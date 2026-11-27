@@ -10,7 +10,7 @@
   "tournament_size": 3,
   "elite_count": 2,
   "gp_generations": 1,
-  "cycles": 8,
+  "cycles": 10,
   "batch_size_instances": 4,
   "validation_interval": 4,
   "validation_candidates": 12,

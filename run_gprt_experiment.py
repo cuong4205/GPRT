@@ -143,7 +143,7 @@ def run_gp_baseline(
         for tree in population:
             fitness = evaluator.fitness(tree, batch)
             record_observation(archive, tree, fitness, cycle, batch)
-        # Match GPRT's additional N=32 on-policy fitness requests. GP receives
+        # Match GPRT's additional on-policy fitness requests. GP receives
         # these as ordinary random exploration candidates, so the budget is both
         # equal and usable by the baseline search.
         for _ in range(config.transformer_samples):
@@ -321,10 +321,14 @@ def main() -> None:
         screening_train_size=screening_train_size,
         archive_seed_count=archive_seed_count,
     )
+    if not seeds or len(seeds) != len(set(seeds)):
+        raise SystemExit("Training seeds must be nonempty and unique")
     if not screening_run and len(seeds) < 5:
         raise SystemExit("The main protocol requires at least five independent training seeds")
     if screening_run and len(seeds) > 2:
         raise SystemExit("A screening run uses at most two seeds")
+    if screening_run and not skip_test:
+        raise SystemExit("--screening-run requires --skip-test")
     if archive_seed_count < 0:
         raise SystemExit("--archive-seed-count cannot be negative")
     instances = discover_instances(data_dir)

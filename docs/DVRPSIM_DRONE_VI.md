@@ -1,115 +1,81 @@
-# Huấn luyện GP và GPRT trên DVRPSim xe tải–drone
+# Xe tải–drone động
 
-Mỗi episode chạy một CSV với một biểu thức cố định. DVRPSim quản lý đồng hồ và sự
-kiện đơn hàng. Bộ điều phối của project lập lịch xe tải–drone và phát lại các sự
-kiện xuất phát, phóng drone, giao, thu hồi và về depot trên cùng đồng hồ. Fitness
-dùng kết quả sau episode, theo thứ tự ưu tiên tỷ lệ giao đúng hạn, quãng đường có
-trọng số trên mỗi đơn, số xe dùng và độ dài biểu thức. GP và GPRT dùng cùng số lượt
-chấm train. Log tách chấm train, sàng lọc, validation, chẩn đoán và lượt mô phỏng
-thực chạy sau cache.
+## Bài toán và dữ liệu
 
-## Chạy
+Một đội xe tải cố định phục vụ đơn từ một depot. Mỗi đơn có tọa độ, nhu cầu, thời điểm xuất hiện và cửa sổ thời gian. Xe tải có thể giao trực tiếp hoặc mang theo hàng để drone giao. Mỗi lượt bay (sortie) phục vụ một khách giữa hai điểm dừng liên tiếp của xe, kể cả chặng depot–depot. Xe tải và drone phải gặp lại trước khi xe tiếp tục phục vụ ở điểm dừng kế tiếp. Một xe có thể về depot rồi đi chuyến mới.
 
-```powershell
-.venv/Scripts/python.exe run_dvrpsim_drone.py inspect --fleet 10 --fold 0
-.venv/Scripts/python.exe run_dvrpsim_drone.py train --fleet 10 --fold 0 --config configs/dvrpsim_drone_quality.json --output outputs/dvrpsim_drone/quality_replay
-.venv/Scripts/python.exe run_dvrpsim_drone.py test --fleet 10 --fold 0 --output outputs/dvrpsim_drone/quality_replay
-.venv/Scripts/python.exe run_dvrpsim_drone.py test --fleet 10 --fold 0 --output outputs/dvrpsim_drone/quality_replay --transfer
-```
+Bộ `data/Dataset_DVRPTW_drone_GP_RNN/` có 56 instance 100 khách, 60 instance 200 khách và 60 instance 400 khách. Tỷ lệ đơn xuất hiện sau thời điểm 0 lần lượt là 54,6%, 63,5% và 68,1% theo số đơn trong từng quy mô. Dòng dữ liệu đầu tiên là depot ID 0, các dòng sau được đánh ID theo thứ tự. Tên instance giữ nhóm C/R/RC và loại cửa sổ 1/2. Parser kiểm tra schema, khung thời gian và năng lực tải, tính hash nội dung cho từng file và hash của tập tọa độ khách để tạo split. [Bộ đọc CSV và chia tập](../dvrpsim_drone/data.py)
 
-Dùng `--seeds` để chọn seed train và nạp đúng các seed khi test. Dùng output riêng
-cho mỗi fold hoặc cấu hình. Bốn fold lần lượt giữ riêng bốn nhóm tọa độ của bộ 100
-khách để test, dùng nhóm kế tiếp để validation. Bộ 200/400 được đánh giá riêng
-với biểu thức đã khóa. Test kiểm tra hash dữ liệu, split và quy tắc điều phối
-trước khi nạp token trong `policy.json`. Báo cáo ghi số đơn giao đúng hạn,
-đơn còn lại, km từng phương thức, số lượt drone, số lần đổi gán và độ trễ p95.
-Baseline duyệt đơn theo hạn giao giống hai phương pháp học. Greedy ưu tiên quãng
-đường tăng thêm và EDD ưu tiên phương án có ít thời gian dư nhất đến hạn của đơn.
+| Cột CSV | Ý nghĩa và cách dùng |
+|---|---|
+| `x`, `y` | Tọa độ, dùng khoảng cách Euclid tính theo km |
+| `demand` | Khối lượng hàng tính theo kg, gồm cả hàng drone trong tổng tải chuyến xe |
+| `open`, `close` | Thời điểm sớm nhất bắt đầu và hạn **hoàn tất** phục vụ. `close` của depot là hạn về |
+| `servicetime` | Giá trị thời lượng gốc của CSV. Lịch chạy lấy thời lượng theo phương tiện từ file setting |
+| `drone_serve` | Cờ đủ điều kiện drone. Demand cũng phải nằm trong tải trọng drone |
+| `time` | Thời điểm release tính theo phút, parser yêu cầu `0 ≤ time ≤ open ≤ close` |
 
-Để tiếp tục GPRT sau khi gián đoạn, thêm `--methods gprt --resume` vào lệnh
-train và chỉ định đúng thư mục output, seed và cấu hình của lần chạy đó.
+| Tham số setting | Giá trị và vai trò |
+|---|---|
+| `TruckSpeed`, `DroneSpeed` | 50 và 80 km/h, parser quy đổi sang km/phút |
+| `TruckCapacity`, `DroneCapacity` | 1300 và 10 kg, dùng cho kiểm tra tải chuyến và khả năng giao drone |
+| `ServiceTimeTruck`, `ServiceTimeDrone` | 10 và 5 phút cho mỗi lần giao |
+| `LaunchTime`, `RecoveryTime`, `Endurance` | 1, 1 và 30 phút. Endurance tính từ lúc bắt đầu phóng đến hết thu hồi, gồm bay, chờ, giao và đồng bộ |
+| `ServiceWindow` | 5 phút trong metadata setting. Cửa sổ áp dụng khi mô phỏng lấy từ `open`, `close` của CSV |
 
-## Quy tắc điều phối và giả định pilot
+Dữ liệu release đến từ CSV. Các tham số tỷ lệ release/hủy của Solomon là cấu hình cho bộ kịch bản Solomon. Mô hình xe tải–drone hiện dùng tốc độ và thời lượng phục vụ cố định, một drone hoạt động tại một thời điểm trên mỗi xe và thời gian thu hồi xác định theo lịch. [File setting](../data/Dataset_DVRPTW_drone_GP_RNN/dvrptw-setting.txt) · [Kiểm tra lịch](../dvrpsim_drone/routing.py)
 
-- Đọc cột `time` trực tiếp. Đơn có cùng thời điểm được công bố trước khi chấm
-  phương án, kể cả trùng mốc xuất phát. Một đơn chỉ được đưa lên xe tại depot.
-- Xét lại các chuyến dự kiến mỗi khi có đơn mới, đến mốc xuất phát hoặc có xe về
-  depot. Có thể đổi xe, thứ tự và phương thức giao trước khi xuất phát. Từ lúc
-  rời depot đến khi quay lại, toàn bộ chuyến đã chốt. Đơn rút khỏi lịch dự kiến
-  trở lại hàng chờ và được xét trong lần điều phối sau.
-- Thời gian gom đơn mặc định là 5 phút sau lần gán đầu. Nếu khách đầu chuyến
-  chưa mở cửa, xe có thể chờ thêm tại depot đến mốc khởi hành theo giờ mở cửa.
-  Mỗi lần đổi lịch, bộ điều phối tính lại mốc này và kiểm tra toàn bộ lịch tại
-  mốc xuất phát. Xe xuất phát sớm nếu chờ tới mốc đó làm lịch mất khả thi.
-  Dùng `--depart-after-hold` để đo đối chứng chỉ chờ theo thời gian gom đơn.
-- Số xe là tham số bắt buộc vì không có trong CSV. Pilot chọn 10 xe/instance.
-  Mỗi xe có một drone, mỗi sortie giao một đơn, phóng và thu tại hai đầu của
-  một chặng truck, kể cả chặng depot–depot. Một drone mỗi xe cũng là cách
-  thiết lập trong [mã tham chiếu](https://raw.githubusercontent.com/friedeggs01/DVRPTW-drone/main/graph/network.py).
-  Các sortie thực hiện tuần tự. Khi hai phương tiện đến lệch giờ, phải đợi nhau trước khi thu hồi.
-- Dùng khoảng cách Euclid theo km, tốc độ và thời gian phục vụ theo cấu hình,
-  kiểm tra **hoàn tất** phục vụ trước hạn đóng. Endurance gồm phóng, bay, phục
-  vụ, chờ và thu hồi. Trường ServiceWindow được lưu từ cấu hình. Lịch lấy cửa
-  sổ từng khách trực tiếp từ open/close.
-- Mỗi đơn được xét theo hạn giao tăng dần. Bộ dựng xét ba khoảng chèn cuối của
-  mỗi xe và loại lịch vi phạm trước khi gọi biểu thức. Fitness dùng km truck
-  cộng 0,25 lần km drone theo mặc định. Đây là quy ước pilot, không phải phép
-  đo phát thải. Các giả định này được lưu cùng manifest và áp dụng cho cả
-  train, validation, test và baseline.
+## Điều phối theo sự kiện
 
+1. Mỗi CSV tạo một episode. DVRPSim quản lý đồng hồ và vòng đời đơn. Callback release thêm đơn vào tập chờ. Điều phối được yêu cầu khi có release, chuông hẹn xuất phát hoặc xe về depot. Ở cùng một mốc giờ, release và xe về được xử lý trước chuông hẹn và điều phối.
+2. Bộ điều phối dựng lại các kế hoạch tạm của xe rảnh. Duyệt các đơn đã xuất hiện theo `(close, customer_id)` và thử chèn đơn bằng xe hoặc bằng sortie nếu đủ điều kiện. Mặc định thử ba vị trí cuối mỗi tuyến. `--retry-earlier-gaps` mở rộng sang các vị trí sớm hơn khi vòng đầu không tìm được phương án khả thi.
+3. Với từng ứng viên, tính lại cả lịch từ thời điểm hiện tại. Loại nếu vượt tải, có đơn chưa release, vượt `close`, về depot trễ hoặc vượt endurance. Nếu có sortie, điểm gặp lại là thời điểm muộn hơn giữa xe và drone cộng thời gian thu hồi. Trong các ứng viên khả thi, lấy `(heuristic score, vehicle ID, insertion index)` nhỏ nhất. Vì thứ tự duyệt đơn theo hạn đã cố định, heuristic quyết định xe, phương thức giao và vị trí chèn.
+4. Kế hoạch có thể chờ ở depot để gom đơn. Mặc định thời gian giữ là 5 phút kể từ kế hoạch đầu của xe và có thể chờ thêm nếu các dịch vụ ở chặng đầu chưa sẵn sàng. Nếu lịch xuất phát muộn mất khả thi, xe có thể xuất phát ngay bằng lịch hiện tại. Gán tạm có thể đổi khi có sự kiện tiếp theo.
+5. Khi xe xuất phát, các đơn trên chuyến được cam kết và rời tập chờ. Simulator phát lại timeline phóng, giao, thu hồi, về depot, kiểm tra độc lập thời điểm giao và trạng thái sortie khi phát sự kiện. Đơn còn lại cuối episode được tính là chưa phục vụ. [Điều phối và vòng đời đơn](../dvrpsim_drone/simulator.py) · [DVRPSim](https://pypi.org/project/dvrpsim/1.0.0/)
 
-## Cấu hình cải thiện heuristic
+## Luật chấm vị trí chèn
 
-Runner động mặc định dùng `dvrpsim_drone_quality.json` với quần thể 16,
-8 mẫu Transformer, 2 thế hệ GP mỗi chu kỳ, 16 chu kỳ, batch 4 và cây tối đa
-31 token, sâu 4. Mỗi 4 chu kỳ, sàng lọc trên 8 instance train và chấm tối đa
-8 ứng viên trên validation. Việc chia batch và chọn tập sàng lọc sử dụng họ
-C1/C2/R1/R2/RC1/RC2 lấy từ tên CSV có tiền tố quy mô.
+Terminal được đo sau khi tính lịch ứng viên. `horizon` là hạn về depot, còn `truck_service` là thời gian phục vụ của xe.
 
-GP và GPRT khởi tạo bằng `trip_duration`, `extra_duration`, `extra_cost` và
-`service_delay` trong quần thể đã ấn định. Mỗi phương pháp có thể đưa hai elite
-đã sàng lọc trên train sang batch mới. GPRT tính policy gradient từ mẫu do
-Transformer sinh và học mô phỏng biểu thức elite qua một thành phần loss riêng.
+| Terminal | Giá trị |
+|---|---|
+| `slack`, `trip_duration` | Thời gian từ lúc giao đến hạn của đơn và từ hiện tại đến lúc về depot, chia horizon |
+| `remaining_capacity`, `demand` | Tải trống sau khi chèn và nhu cầu đơn, chia tải trọng xe |
+| `current_time`, `order_age` | Thời điểm hiện tại và thời gian từ release, chia horizon |
+| `extra_truck_km`, `extra_drone_km` | Km tăng thêm cho từng phương tiện, chia tích horizon và tốc độ tương ứng |
+| `rendezvous_wait`, `endurance_margin` | Tổng chênh lệch thời điểm đến điểm hẹn, chia horizon. Biên endurance nhỏ nhất, chia endurance |
+| `is_drone`, `is_new_trip` | Cờ giao bằng drone và cờ mở chuyến ở xe đang có kế hoạch rỗng |
+| `extra_duration`, `extra_cost` | Phần tăng thời gian kết thúc, chia `truck_service`. Phần tăng km có trọng số, chia tích tốc độ xe và `truck_service` |
+| `service_wait`, `min_route_slack`, `service_delay` | Tổng chờ mở cửa, biên thời gian nhỏ nhất của tuyến kể cả depot, thời gian từ hiện tại đến lúc giao đơn. Cả ba chia `truck_service` |
 
-Biểu thức có thể dùng thời gian và chi phí tăng thêm của chuyến, tổng thời
-gian chờ phục vụ, biên thời gian nhỏ nhất trên lịch và thời gian đến khi giao
-xong đơn mới. Các đặc trưng thời gian mới chuẩn hóa theo thời gian phục vụ
-của xe tải. Chi phí tăng thêm chuẩn hóa theo quãng đường xe tải đi được trong
-cùng khoảng thời gian.
+## Chia tập theo tọa độ
 
-Manifest ghi phiên bản simulator, vocabulary và cách chia batch. Checkpoint
-kiểm tra quy tắc evaluator và các biểu thức khởi tạo khi tiếp tục huấn luyện.
-Dùng thư mục output riêng cho phiên bản này. Kết quả test kèm luật
-`trip_duration` trên cùng simulator để đối chiếu chất lượng biểu thức.
+Với bộ 100 khách, bốn nhóm tọa độ được sắp theo hash của tập tọa độ. `--fold 0..3` chọn một nhóm test, nhóm liền sau theo vòng làm validation, hai nhóm còn lại làm train. Preset chính dùng 10 cycle, đủ cho fold lớn nhất với 39 instance train và batch 4. Bộ 200/400 có 120 instance transfer và được đánh giá riêng.
 
-## Kết quả cải thiện trên fold 0
+| Fold | Nhóm test | Train | Validation | Test |
+|---:|---|---:|---:|---:|
+| 0 | C1 | 31 | 16 | 9 |
+| 1 | RC1/RC2 | 17 | 23 | 16 |
+| 2 | R1/R2 | 25 | 8 | 23 |
+| 3 | C2 | 39 | 9 | 8 |
 
-GP và GPRT hoàn thành 16 chu kỳ cho từng seed 42 và 43. Mỗi lượt đi qua đủ 31
-instance train với 4.464 lượt chấm biểu thức–instance, so với 1.092 lượt ở
-pilot cũ. Validation dùng 16 instance để chọn biểu thức. Tập test 100 khách
-có 9 instance. Đánh giá chuyển quy mô dùng seed 42 với 60 instance mỗi cỡ.
-Các phương pháp dùng đội 10 xe trên từng instance.
+## Huấn luyện, chọn luật và kiểm thử
 
-| Phương pháp | Seed | Biểu thức | Đúng hạn validation | Đúng hạn test 100 |
-|---|---:|---|---:|---:|
-| GP | 42 | `extra_cost - min_route_slack` | 82,88% | 98,22% |
-| GP | 43 | `trip_duration + extra_truck_km` | 81,88% | 96,89% |
-| GPRT | 42 và 43 | `extra_truck_km` | 81,13% | 97,89% |
+- **Train.** `DynamicEvaluator` chạy một episode cho mỗi cặp cây–instance trong batch. Fitness xếp lần lượt theo tỷ lệ chưa giao trung bình, quãng đường có trọng số trên mỗi khách, số xe dùng và số node nhân hệ số phạt. Quãng đường có trọng số là `truck_km + drone_cost_ratio * drone_km`. Vi phạm cứng bị loại trước dispatch, lỗi mô phỏng làm dừng đánh giá. Cùng evaluator cấp fitness cho tiến hóa GP, reward các cây Transformer và sàng lọc elite.
+- **Validation.** Dùng cùng môi trường điều phối trên nhóm validation để chọn cây cho mỗi cặp method–seed. `--screen-initial-rules` chọn luật khởi tạo cho hai phương pháp trên một tập con cố định của train, trước khi vào vòng huấn luyện.
+- **Test và transfer.** Runner đối chiếu manifest dữ liệu, fleet, fold và cấu hình điều phối, rồi nạp token của cây trong `policy.json`. Test chạy episode với cây cố định. Ba đối chứng duyệt cùng thứ tự đơn và xếp phương án bằng chi phí tăng thêm (greedy), biên thời gian của đơn (EDD) hoặc thời lượng chuyến (`trip_duration`).
+- **Chỉ số.** Báo tỷ lệ giao đúng hạn, số đơn chưa giao, km xe/drone và km có trọng số, số xe dùng, số lượt giao drone, thời gian chờ gặp lại, số lần đổi gán và p95 độ trễ điều phối. So GP/GPRT trên cùng instance, seed và điều kiện chạy. Đọc mức phục vụ cùng quãng đường vì hai heuristic có thể giao số đơn khác nhau. [Evaluator động](../dvrpsim_drone/evaluator.py) · [Runner train/test](../run_dvrpsim_drone.py)
 
-| Tập đánh giá | Pilot cũ GP/GPRT | `trip_duration` trên simulator mới | Greedy mới | EDD mới | GP mới, seed 42 | GPRT mới, seed 42 |
-|---|---:|---:|---:|---:|---:|---:|
-| 100 khách | 94,67% | 97,78% | 98,78% | 99,89% | 98,22% | 97,89% |
-| 200 khách | 78,83% | 78,60% | 80,43% | 76,35% | 78,84% | 80,75% |
-| 400 khách | 55,82% | 55,75% | 55,66% | 50,25% | 56,33% | 56,13% |
+## Tham số điều phối và giao thức
 
-So với pilot cũ ở 400 khách, GP giao thêm 123 đơn đúng hạn và giảm 7,70%
-quãng đường có trọng số. GPRT giao thêm 75 đơn với quãng đường có trọng số
-tăng 5,17%. Ở 200 khách, GPRT giao thêm 230 đơn và giảm 4,14% quãng đường
-có trọng số. Ở 100 khách, EDD có số đơn đúng hạn cao nhất trên simulator mới,
-với tổng quãng đường có trọng số khoảng 29.243 km so với 21.054 km của GPRT.
-Kết quả mô tả một fold. Hai seed GPRT chọn cùng biểu thức và GP đạt validation
-cao hơn ở cả hai seed.
+| Tham số CLI | Vai trò |
+|---|---|
+| `--fleet`, `--fold` | Số xe bắt buộc và nhóm tọa độ giữ lại |
+| `--seeds`, `--methods`, `--threads` | Seed khởi tạo tìm kiếm, lựa chọn GP/GPRT, số thread PyTorch |
+| `--config` | JSON huấn luyện, mặc định `dvrpsim_drone_additive.json` |
+| `--hold-minutes`, `--depart-after-hold` | Thời gian giữ ở depot, mặc định 5 phút. Cờ xuất phát sau thời gian giữ tắt cơ chế chờ thêm theo thời gian mở cửa |
+| `--drone-cost-ratio`, `--truck-only` | Trọng số km drone, mặc định 0.25. Cờ truck-only tắt ứng viên giao bằng drone |
+| `--retry-earlier-gaps`, `--screen-initial-rules` | Mở rộng tìm vị trí chèn khi cần, và sàng lọc luật khởi tạo trên train |
+| `--transfer`, `--resume` | Test trên bộ 200/400, hoặc tiếp tục một lượt train GPRT đang dang dở |
 
-[Test seed 42](../outputs/dvrpsim_drone/quality_v2/family_fixed_seed42/test_results.json) ·
-[Test seed 43](../outputs/dvrpsim_drone/quality_v2/family_fixed_seed43/test_results.json) ·
-[Chuyển quy mô seed 42](../outputs/dvrpsim_drone/quality_v2/family_fixed_seed42/transfer_results.json)
+[Giải thích cấu hình GP/Transformer/RL](MODEL.md#cấu-hình-từng-thành-phần) · [Lệnh huấn luyện và đánh giá](RUN_GPRT_VRPTW.md#huấn-luyện-và-test-xe-tải-với-drone)

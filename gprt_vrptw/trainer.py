@@ -214,17 +214,11 @@ class GPRTTrainer:
 
     def load_checkpoint(self, path: Path) -> int:
         state = torch.load(path, map_location=self.device, weights_only=False)
-        checkpoint_config = {
-            "imitation_warmup_steps": 0,
-            "guided_samples": 0,
-            "guided_mode": "complete_prefix",
-            **state["config"],
-        }
-        if checkpoint_config != self.config.to_dict():
+        if state["config"] != self.config.to_dict():
             raise ValueError("Resume config differs from checkpoint config")
         if state["vocabulary"] != list(self.grammar.vocab):
             raise ValueError("Checkpoint vocabulary differs from current grammar")
-        if state.get("initial_trees", ()) != self.initial_trees:
+        if state["initial_trees"] != self.initial_trees:
             raise ValueError("Checkpoint initial trees differ from the current run")
         if state["routing_runtime"] != self.evaluator.runtime_info:
             raise ValueError("Checkpoint evaluator protocol differs from the current run")
@@ -234,12 +228,12 @@ class GPRTTrainer:
         self.logs = state["logs"]
         self.completed_cycles = int(state["training_step"])
         self.baseline = state["baseline"]
-        self.seen_training_instances = set(state.get("seen_training_instances", []))
-        self.screening_instance_names = tuple(state.get("screening_instance_names", ()))
+        self.seen_training_instances = set(state["seen_training_instances"])
+        self.screening_instance_names = tuple(state["screening_instance_names"])
         self.best_validation_fitness = state["best_validation_fitness"]
         self.best_tree = state["best_validation_heuristic"]
-        self.evaluator.cache = state.get("evaluator_cache", {})
-        self.evaluator.stats = state.get("evaluator_stats", EvaluationStats())
+        self.evaluator.cache = state["evaluator_cache"]
+        self.evaluator.stats = state["evaluator_stats"]
         random.setstate(state["rng_state"]["python_global"])
         self.rng.setstate(state["rng_state"]["python_local"])
         torch.set_rng_state(state["rng_state"]["torch_cpu"])

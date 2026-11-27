@@ -76,7 +76,7 @@ def main():
     parser.add_argument("--fold", type=int, default=0)
     parser.add_argument("--seeds", type=int, nargs="+", default=[42])
     parser.add_argument("--methods", nargs="+", choices=("gp", "gprt"), default=["gp", "gprt"])
-    parser.add_argument("--config", type=Path, default=ROOT / "configs" / "dvrpsim_drone_quality.json")
+    parser.add_argument("--config", type=Path, default=ROOT / "configs" / "dvrpsim_drone_additive.json")
     parser.add_argument("--hold-minutes", type=float, default=5.0)
     parser.add_argument("--drone-cost-ratio", type=float, default=0.25)
     parser.add_argument("--truck-only", action="store_true")
@@ -119,8 +119,6 @@ def main():
         "instances": {i.name: {"sha256": i.sha256, "layout": i.layout, "split": split[i.name]}
                       for i in instances},
     }
-    if not dispatch.retry_earlier_gaps:
-        del manifest["dispatch"]["retry_earlier_gaps"]
     if args.screen_initial_rules:
         manifest["initial_rule_pool"] = [tree_to_prefix(tree) for tree in RULE_POOL]
     if args.stage == "inspect":

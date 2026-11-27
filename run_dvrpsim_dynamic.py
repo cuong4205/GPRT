@@ -222,9 +222,10 @@ def _run_phase(config: dict[str, Any], phase: str, output_dir: Path, *,
     if not methods or len(set(methods)) != len(methods) or set(methods) - {"gp", "gprt", "edd", "greedy"}:
         raise ValueError("methods must be a nonempty unique selection of gprt, gp, edd, greedy")
     seed_filter = tuple(config["training_seeds"]) if config.get("training_seeds") else None
+    policy_roots = config.get("policy_roots", {})
     policies = [policy for method in methods if method in {"gp", "gprt"}
                 for policy in load_selected_policies(ROOT, (method,),
-                    policy_root=config.get("policy_roots", {}).get(method, config.get("policy_root", "outputs/gprt_vrptw/reduced_main")),
+                    policy_root=policy_roots.get(method) or config["policy_root"],
                     training_seeds=seed_filter)]
     policies_by_method: dict[str, list[PolicySpec]] = {
         name: [policy for policy in policies if policy.name == name]

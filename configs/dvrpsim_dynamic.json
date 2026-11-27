@@ -15,8 +15,8 @@
   "test_scenario_seeds": [20261025, 20261026, 20261027],
   "methods": ["gprt", "gp", "edd"],
   "training_seeds": [20260914, 20260915, 20260916, 20260917, 20260918],
-  "split_manifest": "outputs/gprt_vrptw/reduced_main/split_manifest.json",
-  "policy_root": "outputs/gprt_vrptw/reduced_main",
+  "split_manifest": "outputs/gprt_vrptw/main/split_manifest.json",
+  "policy_root": "outputs/gprt_vrptw/main",
   "solomon_root": "data/data/Solomon",
   "due_date_semantics": "latest service start; enforced by the candidate filter and independent episode checker"
 }

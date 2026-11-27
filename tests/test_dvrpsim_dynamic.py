@@ -9,7 +9,6 @@ import pytest
 
 from dvrpsim_dynamic.simulator import (
     audit_routes,
-    make_release_times,
     parse_expression,
     run_episode,
     PolicySpec,
@@ -48,36 +47,21 @@ def test_expression_reader_accepts_only_project_grammar() -> None:
     )
 
 
-def test_dynamic_releases_are_seeded_and_individually_feasible() -> None:
-    instance = _tiny_instance()
-    first = make_release_times(instance, "dynamic", 42)
-    second = make_release_times(instance, "dynamic", 42)
-    assert first == second
-    for customer_id, release in first.items():
-        customer = instance.customers[customer_id]
-        service_start = max(
-            release + instance.distance(0, customer_id), customer.ready_time
-        )
-        assert service_start <= customer.due_date + 1e-9
-        assert (
-            service_start
-            + customer.service_time
-            + instance.distance(customer_id, 0)
-            <= instance.depot.due_date + 1e-9
-        )
-
-
 def test_solomon_due_bound_means_service_start_not_service_completion() -> None:
-    instance = parse_instance(Path("data/data/Solomon/c102.txt"))
-    releases = make_release_times(instance, "dynamic", 20261025)
-    customer = instance.customers[13]
-    service_start = max(
-        releases[13] + instance.distance(0, 13), customer.ready_time
-    )
-    assert customer.service_time == 90.0
-    assert customer.due_date == 92.0
-    assert releases[13] >= 0.0
-    assert service_start <= customer.due_date + 1e-9
+    instance = _tiny_instance()
+    customer = replace(instance.customers[1], ready_time=19, service_time=10)
+    instance = replace(instance, customers=(instance.depot, customer))
+    scenario = generate_scenario(instance, rules=ScenarioConfig(
+        dynamic_ratio=1, dynamic_lead_min=10, dynamic_lead_max=10,
+        cancel_candidate_ratio=0,
+    ))
+    release = scenario.release_times[1]
+    service_start = max(release + instance.distance(0, 1), customer.ready_time)
+    assert release == 9
+    assert service_start <= customer.due_date < service_start + customer.service_time
+    result, _ = _run(instance, releases=scenario.release_times)
+    assert result["served"] == 1
+    assert result["violation_count"] == 0
 
 
 def test_independent_audit_detects_capacity_and_late_service() -> None:
@@ -144,16 +128,16 @@ def test_plan_scenario_has_exact_groups_and_preserves_benchmark(tmp_path):
     assert parse_instance(instance.path).customers == instance.customers
 
 
-def test_default_config_uses_seventy_percent_and_legacy_ratio_is_explicit():
+def test_default_and_custom_dynamic_ratios():
     config = json.loads(Path("configs/dvrpsim_dynamic.json").read_text(encoding="utf-8"))
     assert ScenarioConfig().dynamic_ratio == config["scenario"]["dynamic_ratio"] == .70
     instance = parse_instance("data/data/Solomon/c101.txt")
     current = generate_scenario(instance, 42)
-    legacy = generate_scenario(instance, 42, rules=ScenarioConfig(dynamic_ratio=.30))
+    custom = generate_scenario(instance, 42, rules=ScenarioConfig(dynamic_ratio=.30))
     assert sum(o.dynamic_selected for o in current.orders) == 70
-    assert sum(o.dynamic_selected for o in legacy.orders) == 30
+    assert sum(o.dynamic_selected for o in custom.orders) == 30
     assert sum(o.release_time > 0 for o in current.orders) <= 70
-    assert [cid for cid, _ in current.cancellation_requests] == [cid for cid, _ in legacy.cancellation_requests]
+    assert [cid for cid, _ in current.cancellation_requests] == [cid for cid, _ in custom.cancellation_requests]
 
 
 def test_small_counts_use_half_up_and_selected_dynamic_can_release_at_zero():

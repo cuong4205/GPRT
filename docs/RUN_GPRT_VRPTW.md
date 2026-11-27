@@ -1,76 +1,79 @@
-# Hướng dẫn chạy
+# Chạy và kiểm tra dự án
 
-Chạy các lệnh từ thư mục gốc. Cài `requirements-dev.txt` theo [README](../README.md); `requirements-fast.txt` bổ sung Numba. Dùng `python` thay `.venv/Scripts/python.exe` nếu đã kích hoạt môi trường. Các lệnh train đầy đủ có thể tốn nhiều thời gian.
-
-## Solomon: GP và GPRT
-
-Cần đủ 56 instance trong `data/data/Solomon` hoặc truyền `--data-dir <đường-dẫn>`. Đường dẫn mặc định hiện chưa có trong workspace. Cấu hình chính dùng 32 cycle và 5 seed; screening tối đa hai seed và nên bỏ test.
+Các lệnh PowerShell chạy từ thư mục gốc sau khi cài môi trường ở [README](../README.md). Dùng thư mục mới dưới `outputs/` cho mỗi thí nghiệm. Có thể cài thêm `requirements-fast.txt` để dùng backend Numba cho Solomon.
 
 ```powershell
-.venv/Scripts/python.exe run_gprt_experiment.py --config configs/gprt_main.json
-.venv/Scripts/python.exe run_gprt_experiment.py --config configs/gp_main.json
-.venv/Scripts/python.exe run_gprt_experiment.py --config configs/gprt_archive_seed_8cycle.json
-.venv/Scripts/python.exe validate_gprt_results.py --results-dir outputs/gprt_vrptw/main
+$projectPython = '.venv/Scripts/python.exe'
 ```
 
-`--route-backend auto` chọn Numba nếu có; `python` và `numba` cho phép chọn rõ backend. Override đường dẫn với `--data-dir`, `--output-dir`. Để xem tham số khác chạy `run_gprt_experiment.py --help`. Preset archive là GPRT screening train/validation, không phải method mới. `run_experiment.py` là wrapper tương thích GP.
+## Huấn luyện và test xe tải với drone
 
-## Solomon end-to-end
+Dữ liệu CSV đi kèm repo. Lệnh `inspect` kiểm tra loader và in số instance mỗi split.
 
 ```powershell
-.venv/Scripts/python.exe run_end_to_end.py --data-dir <duong-dan-Solomon> --dry-run
-.venv/Scripts/python.exe run_end_to_end.py --data-dir <duong-dan-Solomon> --output-dir outputs/end_to_end_32cycle/run_01
+& $projectPython run_dvrpsim_drone.py inspect --fleet 10 --fold 0
 ```
 
-Bỏ `--data-dir` nếu dữ liệu đã ở đường dẫn mặc định. Dry-run vẫn đọc và kiểm tra dữ liệu, nhưng không train hoặc ghi output. Pipeline khóa 5 seed cho mỗi phương pháp và 32 cycle: train bỏ test → khóa biểu thức → validation động → test tĩnh → test động → báo cáo. `--resume` yêu cầu cùng output, code, dữ liệu, cấu hình và môi trường; stage hoàn tất được kiểm tra hash và bỏ qua, stage chưa hoàn tất chạy lại từ đầu. Giữ các tùy chọn `--data-dir`, `--device`, `--route-backend`, `--threads` nhất quán.
-
-## Solomon động độc lập
-
-Cần Solomon, split manifest và heuristic GP/GPRT đã train. Đường dẫn mặc định được ghi trong `configs/dvrpsim_dynamic.json`; sửa bản sao config nếu dữ liệu, manifest hoặc policy nằm ở nơi khác, hoặc dùng `--policy-root`. Chạy trong output mới:
+Chạy nhanh một seed và một cycle để kiểm tra đường đi từ train qua validation đến test. Preset smoke giảm ngân sách và chỉ cần bao phủ một phần train.
 
 ```powershell
-.venv/Scripts/python.exe run_dvrpsim_dynamic.py --config configs/dvrpsim_dynamic.json --phase smoke --output-dir outputs/dynamic_run
-.venv/Scripts/python.exe run_dvrpsim_dynamic.py --config configs/dvrpsim_dynamic.json --phase all --output-dir outputs/dynamic_run
-.venv/Scripts/python.exe validate_dvrpsim_results.py --results-dir outputs/dynamic_run/final
+& $projectPython run_dvrpsim_drone.py train --fleet 10 --fold 0 --config configs/dvrpsim_drone_smoke.json --output outputs/drone_smoke
+& $projectPython run_dvrpsim_drone.py test --fleet 10 --fold 0 --output outputs/drone_smoke
 ```
 
-Các phase gồm `smoke`, `pilot`, `final`, `all` (pilot và final). Có thể replay scenario bằng `--phase smoke --scenario-file <file>`. Mặc định có GP, GPRT, EDD; `--methods` có thêm lựa chọn `greedy`. Tham khảo [mô hình](MODEL.md) để phân biệt chính sách động và benchmark tĩnh.
-
-## Xe tải–drone
-
-Dataset CSV mặc định đã có trong `data/Dataset_DVRPTW_drone_GP_RNN`. Các lệnh sau dùng seed mặc định 42, fold 0 và output riêng:
+Chạy preset chính với GP và GPRT. Ví dụ dùng năm seed, bật tìm thêm vị trí chèn khi cần và sàng lọc luật khởi tạo trên train.
 
 ```powershell
-.venv/Scripts/python.exe run_dvrpsim_drone.py inspect --fleet 10 --fold 0
-.venv/Scripts/python.exe run_dvrpsim_drone.py train --fleet 10 --fold 0 --config configs/dvrpsim_drone_quality.json --output outputs/dvrpsim_drone/new_run
-.venv/Scripts/python.exe run_dvrpsim_drone.py test --fleet 10 --fold 0 --output outputs/dvrpsim_drone/new_run
-.venv/Scripts/python.exe run_dvrpsim_drone.py test --fleet 10 --fold 0 --output outputs/dvrpsim_drone/new_run --transfer
+$droneRun = @('--fleet', '10', '--fold', '0', '--seeds', '42', '43', '44', '45', '46',
+              '--retry-earlier-gaps', '--screen-initial-rules', '--output', 'outputs/drone_fold0')
+& $projectPython run_dvrpsim_drone.py train @droneRun
+& $projectPython run_dvrpsim_drone.py test @droneRun
+& $projectPython run_dvrpsim_drone.py test @droneRun --transfer
 ```
 
-Dùng cùng `--seeds`, `--methods`, `--fleet`, `--fold` và các tùy chọn điều phối khi train/test. Với output của nhiều seed, chỉ định lại `--seeds` để đánh giá đúng các seed cần dùng. Resume GPRT chưa hoàn thành bằng `train ... --methods gprt --resume` với cùng cấu hình, seed và thư mục; GP không hỗ trợ resume này. Mỗi fold/cấu hình dùng thư mục riêng. Xem [điều phối và cấu hình](DVRPSIM_DRONE_VI.md).
+Dùng cùng fleet, fold, tùy chọn điều phối và sàng lọc khi train và test. `--seeds` và `--methods` trong test chọn các policy đã được huấn luyện trong thư mục đó. Khi đổi fold hoặc protocol, đổi cả thư mục output. Để tiếp tục từ `last.pt` của một GPRT chưa hoàn thành, dùng `train ... --methods gprt --resume`, chỉ định các seed chưa hoàn thành và dùng đúng cấu hình train. [Bài toán, split và tham số điều phối](DVRPSIM_DRONE_VI.md)
 
-## So sánh hai cách sinh biểu thức
+## Chạy Solomon
 
-Preset `dvrpsim_drone_additive.json` cho Transformer lấy một luật đã có và học thêm hoặc bớt một đặc trưng khi chấm vị trí chèn. Lệnh sau huấn luyện cả GP và GPRT rồi đánh giá các biểu thức đã khóa trên nhóm tọa độ giữ lại. Đổi cả hai lệnh sang `--fold 2` và thư mục mới để lặp lại với nhóm R1/R2.
+Lấy ZIP trong mục **Instance definitions (text)** và đặt đủ 56 tệp văn bản 100 khách dưới `data/data/Solomon/`. Chạy từ bản sao mới cần đặt dữ liệu trước khi chạy Solomon, kể cả dry-run. Dùng tên tệp chữ thường như `c101.txt` để bộ kiểm thử tìm đúng trên hệ thống phân biệt hoa thường. Runner tìm tệp `.txt` theo thư mục con, vì vậy thư mục dữ liệu chỉ nên chứa instance. [Tải Solomon 100 khách từ SINTEF](https://www.sintef.no/projectweb/top/vrptw/100-customers/)
+
+### Pipeline tĩnh và động
 
 ```powershell
-.venv/Scripts/python.exe run_dvrpsim_drone.py train --fleet 10 --fold 0 --seeds 42 43 44 45 46 --config configs/dvrpsim_drone_additive.json --retry-earlier-gaps --screen-initial-rules --output outputs/dvrpsim_drone/additive_replay_f0
-.venv/Scripts/python.exe run_dvrpsim_drone.py test --fleet 10 --fold 0 --seeds 42 43 44 45 46 --retry-earlier-gaps --screen-initial-rules --output outputs/dvrpsim_drone/additive_replay_f0
+& $projectPython run_end_to_end.py --dry-run
+& $projectPython run_end_to_end.py --output-dir outputs/solomon_full
 ```
 
-Đối chứng GPRT cũ dùng `dvrpsim_drone_iterations.json` và thư mục đầu ra riêng. Trên Solomon tĩnh, chạy `run_gprt_experiment.py --config configs/gprt_solomon_additive.json --data-dir <duong-dan-Solomon>`. Preset cấp cho GP và GPRT cùng bốn luật ban đầu. Để tái lập đối chứng GPRT tĩnh, đổi riêng `guided_mode` thành `complete_prefix` trong bản sao preset và chọn thư mục đầu ra mới. [Kết quả năm seed](GPRT_ADDITIVE_QUALITY_VI.md)
+Dry-run kiểm tra đủ dữ liệu và in kế hoạch. Pipeline chính dùng 32 cycle, năm seed cho mỗi phương pháp, rồi lần lượt train trên Solomon tĩnh → khóa biểu thức theo validation tĩnh → kiểm tra trên validation động → test tĩnh → test trong simulator → tạo báo cáo. Kết quả validation động là cổng kiểm tra tính đúng của mô phỏng. Việc chọn heuristic xảy ra trước bước này. `--resume` dùng lại thư mục output với cùng tham số, mã nguồn, dữ liệu và môi trường. Các stage đã hoàn thành được kiểm tra hash, còn stage dang dở chạy lại từ đầu. Truyền `--data-dir` nếu dùng vị trí Solomon khác. [Pipeline](../run_end_to_end.py)
 
-Nếu workspace thiếu Solomon, có thể lấy lại đúng bộ 56 instance từ lịch sử Git của dự án vào một thư mục đầu ra mới rồi chạy như sau.
+### Chạy từng phần
 
 ```powershell
-New-Item -ItemType Directory -Path outputs/solomon_replay_data -Force | Out-Null
-git archive --format=zip --output=outputs/solomon_replay_data/instances.zip f180886 data/data/Solomon
-Expand-Archive -LiteralPath outputs/solomon_replay_data/instances.zip -DestinationPath outputs/solomon_replay_data
-$env:OMP_NUM_THREADS='1'
-$env:MKL_NUM_THREADS='1'
-.venv/Scripts/python.exe run_gprt_experiment.py --config configs/gprt_solomon_additive.json --data-dir outputs/solomon_replay_data/data/data/Solomon --route-backend numba
+& $projectPython run_gprt_experiment.py --config configs/gprt_main.json --methods gp gprt
+& $projectPython validate_gprt_results.py --results-dir outputs/gprt_vrptw/main
+& $projectPython run_dvrpsim_dynamic.py --phase smoke
+& $projectPython run_dvrpsim_dynamic.py --phase all
+& $projectPython validate_dvrpsim_results.py --results-dir outputs/dvrpsim_dynamic/final
 ```
 
-## Artifact
+Lệnh đầu huấn luyện GP và GPRT vào cùng gốc policy của cấu hình động mặc định. Có thể chạy một phương pháp bằng preset GP hoặc GPRT. `gprt_solomon_additive.json` cấu hình đối chiếu GP và GPRT dùng luật khởi tạo và sinh theo `additive_feature`. Với một hoặc hai seed để sàng lọc Solomon, dùng `--screening-run --skip-test`. `--route-backend auto` dùng Numba khi có, còn `python` và `numba` chọn backend rõ ràng. [Các preset](../configs/) · [Cấu hình mô hình](MODEL.md#cấu-hình-từng-thành-phần)
 
-Solomon runner ghi `results.json`, split manifest, CSV, heuristic và log theo method/seed; GPRT có checkpoint. Pipeline end-to-end ghi manifest, các cấu hình đã khóa, log, kết quả validation/test và báo cáo. Xe tải–drone ghi `benchmark.json`, `policy.json`, heuristic, log/checkpoint và `test_results.json` hoặc `transfer_results.json`. Không dùng kết quả test để chọn lại heuristic. Các kết quả trong `outputs/` là dữ liệu cục bộ và có thể không có trong bản sao repository.
+Các phase của runner động là `smoke`, `pilot` (tập con validation), `final` (test) và `all` (pilot rồi final). Dùng `--phase smoke --scenario-file` để replay một kịch bản đã lưu. Nếu dữ liệu hoặc file policy nằm ngoài vị trí mặc định, chỉnh `solomon_root`, `split_manifest` và `policy_root` trong bản sao config. `--policy-root` ghi đè gốc policy chung. `policy_roots` trong JSON có thể khai báo gốc riêng cho từng phương pháp. `training_seeds` chọn policy đã học, còn `pilot_scenario_seeds` và `test_scenario_seeds` tạo lịch xuất hiện/hủy. [Cấu hình Solomon động](../configs/dvrpsim_dynamic.json)
+
+## Output và kiểm tra
+
+| Luồng | Tệp chính |
+|---|---|
+| Train động | `benchmark.json` nhận diện dữ liệu và điều phối. Mỗi cặp phương pháp–seed có `policy.json` và `final_heuristic.txt`. GPRT có checkpoint và số liệu huấn luyện |
+| Test động | `test_results.json` cho nhóm tọa độ giữ riêng, `transfer_results.json` cho 200/400 khách |
+| Train/test Solomon tĩnh | `results.json`, `split_manifest.json`, bảng CSV và heuristic theo phương pháp–seed |
+| Replay Solomon động | Manifest, kịch bản, sự kiện, kết quả episode và báo cáo audit theo phase |
+| Pipeline Solomon | `pipeline_manifest.json`, `pipeline_summary.json` và `end_to_end_report.md` |
+
+Khi báo cáo, giữ tham số, seed và split cố định trong một phép so sánh. Đọc tỷ lệ phục vụ cùng quãng đường và tách chi phí học offline khỏi độ trễ điều phối. `outputs/` được tạo khi chạy và được Git bỏ qua.
+
+Khi có Solomon, chạy toàn bộ suite để kiểm tra grammar, huấn luyện, hai simulator, audit và pipeline.
+
+```powershell
+& $projectPython -m pytest tests -q
+```

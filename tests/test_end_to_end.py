@@ -35,7 +35,6 @@ def test_plan_is_32_cycles_with_all_validation_instances_and_new_artifacts(tmp_p
     assert set(training["methods"]) == {"gp", "gprt"}
     assert training["require_full_train_coverage"]
     assert dynamic["policy_root"] == training["output_dir"]
-    assert "reduced_main" not in json.dumps(dynamic)
     assert "policy_roots" not in dynamic
     validation = {k for k, v in plan["split"].items() if v == "validation"}
     test = {k for k, v in plan["split"].items() if v == "test"}

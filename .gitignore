@@ -2,5 +2,8 @@
 .agents/
 __pycache__/
 outputs/
+output/
 tmp/
 .venv/
+.pytest_cache/
+/data/data/Solomon/

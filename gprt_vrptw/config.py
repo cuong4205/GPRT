@@ -46,7 +46,7 @@ class GPRTConfig:
     guided_samples: int = 0
     guided_mode: str = "complete_prefix"
 
-    # Fixed full-GPRT feature-v2 protocol.
+    # Training coverage.
     require_full_train_coverage: bool = True
 
     def validate(self) -> None:

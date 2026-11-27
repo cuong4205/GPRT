@@ -114,7 +114,7 @@ def load_selected_policies(
     project_root: str | Path,
     methods: tuple[str, ...] = ("gprt", "gp"),
     *,
-    policy_root: str | Path = "outputs/gprt_vrptw/reduced_main",
+    policy_root: str | Path = "outputs/gprt_vrptw/main",
     training_seeds: tuple[int, ...] | None = None,
 ) -> list[PolicySpec]:
     """Load validation-selected expressions for every completed training seed."""
@@ -155,55 +155,6 @@ def load_selected_policies(
         if not found or (training_seeds is not None and found != set(training_seeds)):
             raise DynamicEpisodeError(f"Missing validation-selected {method} artifacts for requested seeds")
     return policies
-
-
-def make_release_times(
-    instance: VRPTWInstance,
-    mode: ScenarioMode,
-    scenario_seed: int | None,
-    *,
-    release_window_fraction: float = 0.5,
-) -> dict[int, float]:
-    """Legacy uniform-release scenario; new experiments use generate_scenario."""
-    if mode == "static":
-        return {customer_id: 0.0 for customer_id in range(1, len(instance.customers))}
-    if scenario_seed is None:
-        raise ValueError("Dynamic scenarios require a scenario seed")
-    if not 0 < release_window_fraction <= 1:
-        raise ValueError("release_window_fraction must be in (0, 1]")
-
-    import random
-
-    rng = random.Random(scenario_seed)
-    horizon = instance.depot.due_date
-    releases: dict[int, float] = {}
-    for customer_id, customer in enumerate(instance.customers[1:], start=1):
-        outbound = instance.distance(0, customer_id)
-        return_leg = instance.distance(customer_id, 0)
-        earliest_direct_start = max(outbound, customer.ready_time)
-        if earliest_direct_start > customer.due_date or (
-            earliest_direct_start + customer.service_time + return_leg > horizon
-        ):
-            raise DynamicEpisodeError(
-                "Cannot construct a direct-service-feasible release scenario for "
-                f"{instance.name}: customer {customer_id} is infeasible even at "
-                "release time 0 under Solomon's latest-service-start semantics."
-            )
-        # Solomon's due_date is a latest service-start bound, so service duration
-        # belongs in the return-to-depot horizon, not in the customer due bound.
-        latest_individual_release = min(
-            customer.due_date - outbound,
-            horizon - outbound - customer.service_time - return_leg,
-        )
-        if latest_individual_release < 0:
-            raise DynamicEpisodeError(
-                "Cannot construct the requested direct-service-feasible release "
-                f"scenario for {instance.name}: customer {customer_id} has a "
-                f"negative release bound ({latest_individual_release:.12g})."
-            )
-        proposed = rng.uniform(0.0, release_window_fraction * horizon)
-        releases[customer_id] = min(proposed, latest_individual_release)
-    return releases
 
 
 def _percentile(values: list[float], percentile: float) -> float:

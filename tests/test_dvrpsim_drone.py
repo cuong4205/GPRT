@@ -69,12 +69,12 @@ def test_drone_timeline_and_reloaded_policy_match_training(tmp_path):
 
 def test_waiting_at_depot_keeps_vehicle_available_for_new_urgent_order(tmp_path):
     data = instance(tmp_path, "4,0,1,40,60,5,0,0\n2,0,1,7,15,5,0,7\n", fleet=1)
-    legacy = run_episode(data, SETTINGS, DispatchConfig(wait_at_depot=False),
+    depart_after_hold = run_episode(data, SETTINGS, DispatchConfig(wait_at_depot=False),
                          "trip_duration", capture_events=True)
     revised = run_episode(data, SETTINGS, DispatchConfig(), "trip_duration", capture_events=True)
-    assert legacy.delivered == 1
+    assert depart_after_hold.delivered == 1
     assert revised.delivered == 2
-    assert (5.0, "depart", 0, (0, 1, 0), (0, 0)) in legacy.events
+    assert (5.0, "depart", 0, (0, 1, 0), (0, 0)) in depart_after_hold.events
     assert (7.0, "depart", 0, (0, 2, 0), (0, 0)) in revised.events
     assert not any(event[1] == "depart" and event[0] < 7 for event in revised.events)
 

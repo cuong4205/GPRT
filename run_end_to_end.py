@@ -81,7 +81,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
                    policy_root=str(out / "training"), solomon_root=str(data),
                    split_manifest=str(out / "training" / "split_manifest.json"),
                    pilot_validation_instances=sorted(k for k, v in split.items() if v == "validation"))
-    dynamic.pop("policy_roots", None)  # Never inherit per-method paths to legacy heuristics.
+    dynamic.pop("policy_roots", None)  # Use the policies trained by this pipeline.
     ScenarioConfig(**dynamic["scenario"])
     for field in ("pilot_scenario_seeds", "test_scenario_seeds"):
         values = dynamic[field]
@@ -286,7 +286,7 @@ def write_report(out: Path) -> list[Path]:
               "Đọc mức phục vụ/hủy cùng quãng đường; dùng paired_comparisons.csv để đối chiếu cùng instance và scenario.",
               "Không suy ra ưu thế thống kê từ trung bình. Chi phí học offline lưu riêng trong pipeline_summary.json.",
               "Static control trong simulator khác benchmark tĩnh về quyền tái sử dụng xe; không so trực tiếp với BKS single-trip.",
-              "Kịch bản là tổng hợp từ Solomon; các test instance này đã xuất hiện trong pilot lịch sử nên không phải một bộ test xác nhận mới hoàn toàn."]
+              "Kịch bản được mô phỏng từ Solomon. Tập test là split benchmark cố định đã được dùng trong dự án."]
     (out / "end_to_end_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return [out / "pipeline_summary.json", out / "end_to_end_report.md"]
 
@@ -353,7 +353,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--training-config", type=Path, default=ROOT / "configs/gprt_main.json")
     parser.add_argument("--dynamic-config", type=Path, default=ROOT / "configs/dvrpsim_dynamic.json")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs/end_to_end_32cycle")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs/end_to_end")
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--route-backend", choices=("auto", "python", "numba"), default="auto")
