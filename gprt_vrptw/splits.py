@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import hashlib
 import random
 import re
 from collections import defaultdict
 
-from vrptw_baselines.data import VRPTWInstance
+from .instances import VRPTWInstance
 
 
 def family(name: str) -> str:
@@ -16,29 +15,6 @@ def family(name: str) -> str:
     letters = "".join(c for c in stem if c.isalpha())
     digits = "".join(c for c in stem if c.isdigit())
     return f"{letters.upper()}{digits[:1]}"
-
-
-def split_solomon(instances: list[VRPTWInstance]) -> dict[str, str]:
-    """Fixed deterministic 32/12/12 stratified Solomon split."""
-    grouped: dict[str, list[VRPTWInstance]] = defaultdict(list)
-    for instance in instances:
-        grouped[family(instance.name)].append(instance)
-    result: dict[str, str] = {}
-    for items in grouped.values():
-        ordered = sorted(
-            items,
-            key=lambda item: hashlib.sha256(item.name.lower().encode()).hexdigest(),
-        )
-        n_val = max(1, round(len(ordered) * 0.2))
-        n_test = max(1, round(len(ordered) * 0.2))
-        n_train = len(ordered) - n_val - n_test
-        for index, instance in enumerate(ordered):
-            value = "train" if index < n_train else "validation" if index < n_train + n_val else "test"
-            result[instance.name.lower()] = value
-    counts = {part: sum(v == part for v in result.values()) for part in ("train", "validation", "test")}
-    if len(instances) == 56 and counts != {"train": 32, "validation": 12, "test": 12}:
-        raise AssertionError(f"Unexpected Solomon split counts: {counts}")
-    return result
 
 
 def stratified_batches(

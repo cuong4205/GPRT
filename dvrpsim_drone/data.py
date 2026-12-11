@@ -10,7 +10,7 @@ from functools import reduce
 from operator import truediv
 from pathlib import Path
 
-from vrptw_baselines.data import Customer, VRPTWInstance
+from gprt_vrptw.instances import Customer, VRPTWInstance
 
 COLUMNS = ("x", "y", "demand", "open", "close", "servicetime", "drone_serve", "time")
 

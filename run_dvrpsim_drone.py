@@ -13,10 +13,11 @@ from dvrpsim_drone.data import Settings, layout_split, load_dataset
 from dvrpsim_drone.evaluator import DynamicEvaluator
 from dvrpsim_drone.simulator import SIMULATOR_VERSION, DispatchConfig, run_episode
 from gprt_vrptw.config import GPRTConfig
+from gprt_vrptw.gp import run_gp_baseline
 from gprt_vrptw.grammar import DRONE_FEATURES, Grammar, prefix_to_tree, tree_to_prefix, tree_to_string
 from gprt_vrptw.splits import stratified_sample
 from gprt_vrptw.trainer import GPRTTrainer
-from run_gprt_experiment import run_gp_baseline
+
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data" / "Dataset_DVRPTW_drone_GP_RNN"
@@ -76,7 +77,7 @@ def main():
     parser.add_argument("--fold", type=int, default=0)
     parser.add_argument("--seeds", type=int, nargs="+", default=[42])
     parser.add_argument("--methods", nargs="+", choices=("gp", "gprt"), default=["gp", "gprt"])
-    parser.add_argument("--config", type=Path, default=ROOT / "configs" / "dvrpsim_drone_quality.json")
+    parser.add_argument("--config", type=Path, default=ROOT / "configs" / "dvrpsim_drone_additive.json")
     parser.add_argument("--hold-minutes", type=float, default=5.0)
     parser.add_argument("--drone-cost-ratio", type=float, default=0.25)
     parser.add_argument("--truck-only", action="store_true")
@@ -170,7 +171,7 @@ def main():
                 evaluator = DynamicEvaluator(settings, dispatch, config.complexity_penalty)
                 grammar = Grammar(config.max_tokens, config.max_depth, features=DRONE_FEATURES)
                 if method == "gp":
-                    tree, fitness, _ = run_gp_baseline(train, validation, config, seed,
+                    tree, fitness = run_gp_baseline(train, validation, config, seed,
                                                        evaluator=evaluator, grammar=grammar,
                                                        initial_trees=initial_trees, progress=True)
                 else:

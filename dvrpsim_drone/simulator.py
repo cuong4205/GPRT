@@ -1,13 +1,15 @@
 """Dynamic benchmark episodes on DVRPSim's event and order lifecycle."""
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass, field
 from functools import partial
 
 from dvrpsim import Model, Order, Vehicle
 
-from dvrpsim_dynamic.simulator import _QuietLoggingCallback
+from dvrpsim.utils.logging import LoggingCallback
+
 from gprt_vrptw.evaluator import compile_tree
 from gprt_vrptw.grammar import DRONE_FEATURES, Tree
 
@@ -39,6 +41,19 @@ class Episode:
     assignments_changed: int
     decision_seconds: tuple[float, ...] = field(compare=False)
     events: tuple[tuple, ...] = ()
+
+
+class _QuietLoggingCallback(LoggingCallback):
+    """Keep per-event simulator logs out of stdout and the project directory."""
+
+    def __init__(self, model: Model) -> None:
+        self.model = model
+        self.logger = logging.getLogger("dvrpsim-drone-quiet")
+        self.logger.disabled = True
+        self.config: dict[str, object] = {}
+
+    def _configure_logger(self) -> None:
+        return
 
 
 class DroneModel(Model):

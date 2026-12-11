@@ -4,6 +4,8 @@ from types import SimpleNamespace
 from dvrpsim_drone.data import Settings, load_instance
 from dvrpsim_drone.evaluator import DynamicEvaluator
 from dvrpsim_drone.simulator import DispatchConfig, run_episode
+from gprt_vrptw.config import GPRTConfig
+from gprt_vrptw.gp import run_gp_baseline
 from gprt_vrptw.grammar import DRONE_FEATURES, Grammar, prefix_to_tree, tree_to_prefix
 from gprt_vrptw.splits import family, stratified_sample
 
@@ -112,3 +114,19 @@ def test_equal_service_totals_allow_distance_to_break_fitness_tie(monkeypatch):
     second = evaluator.fitness("extra_cost", instances)
     assert first.mean_unserved_fraction == second.mean_unserved_fraction == 0.0575
     assert second < first
+
+
+def test_gp_baseline_matches_neural_training_request_budget(tmp_path):
+    data = instance(tmp_path, "4,0,1,0,40,5,1,0\n", fleet=1)
+    evaluator = DynamicEvaluator(SETTINGS, DispatchConfig(), 0.0)
+    config = GPRTConfig(population_size=4, transformer_samples=2, gp_generations=1,
+                        cycles=2, max_tokens=7, max_depth=2)
+
+    tree, fitness = run_gp_baseline([data], [data], config, seed=42, evaluator=evaluator)
+
+    assert Grammar(config.max_tokens, config.max_depth).validate_expression(tree_to_prefix(tree))
+    assert fitness.mean_unserved_fraction == 0.0
+    # GP evaluates an extra random candidate for each neural sample.
+    expected = config.cycles * (config.population_size * (config.gp_generations + 2)
+                                + config.transformer_samples)
+    assert evaluator.stats.train_instance_requests == expected

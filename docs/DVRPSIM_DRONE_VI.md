@@ -12,9 +12,9 @@ thực chạy sau cache.
 
 ```powershell
 .venv/Scripts/python.exe run_dvrpsim_drone.py inspect --fleet 10 --fold 0
-.venv/Scripts/python.exe run_dvrpsim_drone.py train --fleet 10 --fold 0 --config configs/dvrpsim_drone_quality.json --output outputs/dvrpsim_drone/quality_replay
-.venv/Scripts/python.exe run_dvrpsim_drone.py test --fleet 10 --fold 0 --output outputs/dvrpsim_drone/quality_replay
-.venv/Scripts/python.exe run_dvrpsim_drone.py test --fleet 10 --fold 0 --output outputs/dvrpsim_drone/quality_replay --transfer
+.venv/Scripts/python.exe run_dvrpsim_drone.py train --fleet 10 --fold 0 --config configs/dvrpsim_drone_additive.json --output outputs/dvrpsim_drone/fold_0
+.venv/Scripts/python.exe run_dvrpsim_drone.py test --fleet 10 --fold 0 --output outputs/dvrpsim_drone/fold_0
+.venv/Scripts/python.exe run_dvrpsim_drone.py test --fleet 10 --fold 0 --output outputs/dvrpsim_drone/fold_0 --transfer
 ```
 
 Dùng `--seeds` để chọn seed train và nạp đúng các seed khi test. Dùng output riêng
@@ -33,6 +33,7 @@ train và chỉ định đúng thư mục output, seed và cấu hình của l�
 
 - Đọc cột `time` trực tiếp. Đơn có cùng thời điểm được công bố trước khi chấm
   phương án, kể cả trùng mốc xuất phát. Một đơn chỉ được đưa lên xe tại depot.
+  Đơn hết hạn mà chưa được giao được tính vào số đơn chưa phục vụ.
 - Xét lại các chuyến dự kiến mỗi khi có đơn mới, đến mốc xuất phát hoặc có xe về
   depot. Có thể đổi xe, thứ tự và phương thức giao trước khi xuất phát. Từ lúc
   rời depot đến khi quay lại, toàn bộ chuyến đã chốt. Đơn rút khỏi lịch dự kiến
@@ -60,11 +61,10 @@ train và chỉ định đúng thư mục output, seed và cấu hình của l�
 
 ## Cấu hình cải thiện heuristic
 
-Runner động mặc định dùng `dvrpsim_drone_quality.json` với quần thể 16,
-8 mẫu Transformer, 2 thế hệ GP mỗi chu kỳ, 16 chu kỳ, batch 4 và cây tối đa
-31 token, sâu 4. Mỗi 4 chu kỳ, sàng lọc trên 8 instance train và chấm tối đa
-8 ứng viên trên validation. Việc chia batch và chọn tập sàng lọc sử dụng họ
-C1/C2/R1/R2/RC1/RC2 lấy từ tên CSV có tiền tố quy mô.
+Runner dùng preset mặc định `dvrpsim_drone_additive.json` với quần thể 32 cây, 6 mẫu Transformer,
+một thế hệ GP mỗi cycle, 32 cycle, batch 4 và cây tối đa 19 token, sâu 4. Mỗi bốn cycle, sàng lọc trên
+6 instance train và chấm tối đa 12 ứng viên trên validation. Việc chia batch và chọn tập sàng lọc sử dụng
+họ C1/C2/R1/R2/RC1/RC2 lấy từ tên CSV có tiền tố quy mô.
 
 GP và GPRT khởi tạo bằng `trip_duration`, `extra_duration`, `extra_cost` và
 `service_delay` trong quần thể đã ấn định. Mỗi phương pháp có thể đưa hai elite
@@ -82,7 +82,7 @@ kiểm tra quy tắc evaluator và các biểu thức khởi tạo khi tiếp t�
 Dùng thư mục output riêng cho phiên bản này. Kết quả test kèm luật
 `trip_duration` trên cùng simulator để đối chiếu chất lượng biểu thức.
 
-## Kết quả cải thiện trên fold 0
+## Kết quả lịch sử trên fold 0 với ngân sách 16 cycle
 
 GP và GPRT hoàn thành 16 chu kỳ cho từng seed 42 và 43. Mỗi lượt đi qua đủ 31
 instance train với 4.464 lượt chấm biểu thức–instance, so với 1.092 lượt ở

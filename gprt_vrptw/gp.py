@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import json
 import random
+import time
+from typing import TYPE_CHECKING
 
-from vrptw_baselines.data import VRPTWInstance
+from .instances import VRPTWInstance
 
 from .config import GPRTConfig
-from .evaluator import Fitness, FitnessEvaluator
+from .evaluator import Evaluator
 from .grammar import Grammar, Tree, prefix_to_tree, simplify_tree, tree_to_prefix, tree_to_string
+from .selection import record_observation, screen_archive, select_archive_seeds
+from .splits import stratified_batches, stratified_sample
+
+if TYPE_CHECKING:
+    from .evaluator import Fitness
 
 
 def _paths(tree: Tree, prefix: tuple[int, ...] = ()) -> list[tuple[int, ...]]:
@@ -75,7 +83,7 @@ def deduplicate_fill(population: list[Tree], size: int, rng: random.Random, gram
 def evolve_population(
     seeds: list[Tree],
     instances: list[VRPTWInstance],
-    evaluator: FitnessEvaluator,
+    evaluator: Evaluator,
     rng: random.Random,
     grammar: Grammar,
     config: GPRTConfig,
@@ -115,3 +123,75 @@ def evolve_population(
     for fitness, tree in final_pairs:
         archive[tree_to_string(tree)] = min(archive.get(tree_to_string(tree), fitness), fitness)
     return population, archive, generation_best
+
+
+def run_gp_baseline(
+    train: list[VRPTWInstance],
+    validation: list[VRPTWInstance],
+    config: GPRTConfig,
+    seed: int,
+    *,
+    evaluator: Evaluator,
+    grammar: Grammar | None = None,
+    initial_trees: tuple[Tree, ...] = (),
+    progress: bool = False,
+) -> tuple[Tree, Fitness]:
+    rng = random.Random(seed)
+    grammar = grammar if grammar is not None else Grammar(config.max_tokens, config.max_depth)
+    if len(initial_trees) + config.archive_seed_count > config.population_size - config.transformer_samples:
+        raise ValueError("Initial and archive seeds exceed the shared seed budget")
+    batches = stratified_batches(train, config.batch_size_instances, seed=seed)
+    if config.require_full_train_coverage and config.cycles < len(batches):
+        raise ValueError(
+            f"cycles={config.cycles} covers only {config.cycles}/{len(batches)} training batches"
+        )
+    screening = stratified_sample(train, config.screening_train_size)
+    archive: dict[str, dict[str, Any]] = {}
+    best_tree: Tree | None = None
+    best_validation: Fitness | None = None
+    for cycle in range(1, config.cycles + 1):
+        cycle_started = time.perf_counter()
+        batch = batches[(cycle - 1) % len(batches)]
+        old_elites, _ = select_archive_seeds(
+            archive, evaluator, screening, screening[:config.behavior_probe_size],
+            config.archive_seed_count,
+        )
+        seeds = old_elites + list(initial_trees)
+        while len(seeds) < config.population_size:
+            seeds.append(grammar.random_tree(rng, grow=len(seeds) % 2 == 0))
+        population, _, _ = evolve_population(
+            seeds,
+            batch,
+            evaluator,
+            rng,
+            grammar,
+            config,
+        )
+        for tree in population:
+            fitness = evaluator.fitness(tree, batch)
+            record_observation(archive, tree, fitness, cycle, batch)
+        # Match GPRT's additional N=32 on-policy fitness requests. GP receives
+        # these as ordinary random exploration candidates, so the budget is both
+        # equal and usable by the baseline search.
+        for _ in range(config.transformer_samples):
+            tree = grammar.random_tree(rng, grow=True)
+            fitness = evaluator.fitness(tree, batch)
+            record_observation(archive, tree, fitness, cycle, batch)
+        if cycle % config.validation_interval == 0 or cycle == config.cycles:
+            candidates = screen_archive(
+                archive, evaluator, screening, config.validation_candidates
+            )
+            for _, item in candidates:
+                tree = item["tree"]
+                fitness = evaluator.fitness(tree, validation, phase="validation")
+                if best_validation is None or fitness < best_validation:
+                    best_tree, best_validation = tree, fitness
+        if progress:
+            print(json.dumps({
+                "method": "gp", "cycle": cycle,
+                "validation_fitness": list(best_validation) if best_validation is not None else None,
+                "best_expression": tree_to_string(best_tree) if best_tree is not None else None,
+                "wall_seconds": time.perf_counter() - cycle_started,
+            }), flush=True)
+    assert best_tree is not None and best_validation is not None
+    return best_tree, best_validation

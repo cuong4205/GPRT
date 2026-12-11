@@ -10,27 +10,6 @@ Tree: TypeAlias = str | float | tuple
 
 SPECIAL = ("PAD", "BOS", "EOS")
 CONSTANT_TOKENS = ("-1", "-0.5", "0", "0.5", "1", "2")
-CORE_FEATURES = (
-    "d_current",
-    "d_depot",
-    "demand",
-    "ready_time",
-    "due_date",
-    "service_time",
-    "arrival_time",
-    "slack",
-    "wait_time",
-    "remaining_capacity",
-    "route_load",
-    "remaining_fraction",
-    "current_time",
-)
-LOOKAHEAD_FEATURES = (
-    "remaining_vehicles",
-    "next_feasible_fraction",
-    "urgency_rank",
-)
-FEATURES = CORE_FEATURES + LOOKAHEAD_FEATURES
 DRONE_FEATURES = (
     "slack", "trip_duration", "remaining_capacity", "demand", "current_time",
     "order_age", "extra_truck_km", "extra_drone_km", "rendezvous_wait",
@@ -51,9 +30,6 @@ ARITY = {
     "or": 2,
     "if_else": 3,
 }
-VOCAB = SPECIAL + CONSTANT_TOKENS + FEATURES + tuple(ARITY)
-TOKEN_TO_ID = {token: index for index, token in enumerate(VOCAB)}
-
 
 def tree_size(tree: Tree) -> int:
     return 1 if not isinstance(tree, tuple) else 1 + sum(tree_size(c) for c in tree[1:])
@@ -65,7 +41,7 @@ def tree_depth(tree: Tree) -> int:
 
 def tree_to_prefix(tree: Tree) -> list[str]:
     if isinstance(tree, str):
-        if tree not in FEATURES and tree not in DRONE_FEATURES:
+        if tree not in DRONE_FEATURES:
             raise ValueError(f"Unknown terminal: {tree}")
         return [tree]
     if isinstance(tree, (int, float)):
@@ -87,7 +63,7 @@ def prefix_to_tree(tokens: list[str] | tuple[str, ...]) -> Tree:
         if index >= len(tokens):
             raise ValueError("Incomplete prefix expression")
         token = tokens[index]
-        if token in FEATURES or token in DRONE_FEATURES:
+        if token in DRONE_FEATURES:
             return token, index + 1
         if token in CONSTANT_TOKENS:
             return float(token), index + 1
@@ -193,7 +169,7 @@ class GrammarState:
 
 
 class Grammar:
-    def __init__(self, max_tokens: int = 63, max_depth: int = 6, *, features=FEATURES):
+    def __init__(self, max_tokens: int = 63, max_depth: int = 6, *, features=DRONE_FEATURES):
         self.max_tokens = max_tokens
         self.max_depth = max_depth
         self.features = features

@@ -8,17 +8,16 @@ import time
 from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import torch
 
-from vrptw_baselines.data import VRPTWInstance
+from .instances import VRPTWInstance
 
 from .config import GPRTConfig
 from .evaluator import (
     EvaluationStats,
-    Fitness,
-    FitnessEvaluator,
+    Evaluator,
     behavior_fingerprint,
     rank_rewards,
 )
@@ -27,6 +26,9 @@ from .grammar import Grammar, Tree, tree_depth, tree_size, tree_to_prefix, tree_
 from .selection import record_observation, screen_archive, select_archive_seeds
 from .splits import stratified_batches, stratified_sample
 from .transformer import CausalTransformer
+
+if TYPE_CHECKING:
+    from .evaluator import Fitness
 
 
 @dataclass(slots=True)
@@ -126,7 +128,7 @@ def _behaviorally_diverse_elites(
 
 
 class GPRTTrainer:
-    def __init__(self, config: GPRTConfig, *, device: str = "cpu", evaluator=None,
+    def __init__(self, config: GPRTConfig, *, evaluator: Evaluator, device: str = "cpu",
                  grammar: Grammar | None = None, initial_trees: tuple[Tree, ...] = ()):
         config.validate()
         self.config = config
@@ -141,7 +143,7 @@ class GPRTTrainer:
         self.device = torch.device(device)
         self.model = CausalTransformer(self.grammar, config).to(self.device)
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=config.learning_rate)
-        self.evaluator = evaluator if evaluator is not None else FitnessEvaluator(config.complexity_penalty)
+        self.evaluator = evaluator
         self.baseline: float | None = None
         self.archive: dict[str, dict[str, Any]] = {}
         self.logs: list[dict[str, Any]] = []
