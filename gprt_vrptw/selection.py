@@ -3,12 +3,15 @@ from __future__ import annotations
 import hashlib
 import math
 from collections import defaultdict
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
-from vrptw_baselines.data import VRPTWInstance
+from .instances import VRPTWInstance
 
-from .evaluator import Fitness, FitnessEvaluator, behavior_fingerprint
+from .evaluator import Evaluator, behavior_fingerprint
 from .grammar import Tree, tree_to_prefix, tree_to_string
+
+if TYPE_CHECKING:
+    from .evaluator import Fitness
 
 
 Archive = dict[str, dict[str, Any]]
@@ -77,7 +80,7 @@ def quota_candidates(archive: Archive, limit: int) -> list[dict[str, Any]]:
 
 def screen_archive(
     archive: Archive,
-    evaluator: FitnessEvaluator,
+    evaluator: Evaluator,
     screening_instances: list[VRPTWInstance],
     limit: int,
 ) -> list[tuple[Fitness, dict[str, Any]]]:
@@ -98,7 +101,7 @@ def screen_archive(
 
 def select_archive_seeds(
     archive: Archive,
-    evaluator: FitnessEvaluator,
+    evaluator: Evaluator,
     screening_instances: list[VRPTWInstance],
     behavior_probe: list[VRPTWInstance],
     count: int,

@@ -1,4 +1,4 @@
-"""GPRT for Solomon VRPTW: grammar-guided Transformer plus genetic programming."""
+"""Grammar-guided GP and Transformer training for dynamic truck–drone routing."""
 
 from .config import GPRTConfig
 from .grammar import Grammar, Tree

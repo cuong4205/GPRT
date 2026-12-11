@@ -9,13 +9,15 @@ from pathlib import Path
 
 import torch
 
-from run_gprt_experiment import current_process_rss_bytes
+from dvrpsim_drone.data import DroneInstance, Settings
+from dvrpsim_drone.evaluator import DynamicEvaluator, DynamicFitness as Fitness
+from dvrpsim_drone.simulator import DispatchConfig
 from gprt_vrptw.config import GPRTConfig
-from gprt_vrptw.evaluator import compile_tree, normalized_features
+from gprt_vrptw.evaluator import compile_tree
 from gprt_vrptw.gp import crossover, mutate, valid
 from gprt_vrptw.grammar import (
     ARITY,
-    FEATURES,
+    DRONE_FEATURES,
     Grammar,
     prefix_to_tree,
     safe_evaluate,
@@ -28,17 +30,15 @@ from gprt_vrptw.selection import (
     screen_archive,
     select_archive_seeds,
 )
-from gprt_vrptw.splits import split_solomon
 from gprt_vrptw.trainer import GPRTTrainer, normalized_advantages, seed_everything
 from gprt_vrptw.transformer import CausalTransformer
-from vrptw_baselines.data import Customer, VRPTWInstance, discover_instances
-from vrptw_baselines.solver import CandidateContext, validate_solution
+from gprt_vrptw.instances import Customer
 
 
-def tiny_instance(name: str = "tiny", sha: str = "tiny") -> VRPTWInstance:
-    return VRPTWInstance(
+def tiny_instance(name: str = "tiny", sha: str = "tiny") -> DroneInstance:
+    return DroneInstance(
         name=name,
-        path=Path(f"{name}.txt"),
+        path=Path(f"{name}.csv"),
         max_vehicles=2,
         capacity=2,
         customers=(
@@ -49,7 +49,15 @@ def tiny_instance(name: str = "tiny", sha: str = "tiny") -> VRPTWInstance:
         ),
         sha256=sha,
         source="synthetic",
+        release=(0, 0, 0, 0),
+        drone_allowed=(False, True, True, True),
+        layout="tiny",
     )
+
+
+def tiny_evaluator() -> DynamicEvaluator:
+    settings = Settings(1.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 30.0, 1.0, 1.0)
+    return DynamicEvaluator(settings, DispatchConfig(), 0.0001)
 
 
 def tiny_config(cycles: int = 2) -> GPRTConfig:
@@ -75,7 +83,7 @@ def tiny_config(cycles: int = 2) -> GPRTConfig:
 
 class GrammarTests(unittest.TestCase):
     def test_tree_prefix_round_trip_and_semantics(self) -> None:
-        tree = ("if_else", ("ge", "slack", 0.0), ("add", "d_current", 0.5), ("pdiv", "d_depot", 2.0))
+        tree = ("if_else", ("ge", "slack", 0.0), ("add", "extra_truck_km", 0.5), ("pdiv", "extra_drone_km", 2.0))
         tokens = tree_to_prefix(tree)
         restored = prefix_to_tree(tokens)
         self.assertEqual(restored, tree)
@@ -88,16 +96,16 @@ class GrammarTests(unittest.TestCase):
         self.assertNotIn("EOS", grammar.valid_tokens(state))
         grammar.step(state, "add")
         self.assertEqual(len(state.pending_depths), 2)
-        grammar.step(state, "d_current")
+        grammar.step(state, "extra_truck_km")
         self.assertEqual(len(state.pending_depths), 1)
-        grammar.step(state, "d_depot")
+        grammar.step(state, "extra_drone_km")
         self.assertEqual(grammar.valid_tokens(state), ["EOS"])
         with self.assertRaises(ValueError):
-            prefix_to_tree(["add", "d_current"])
+            prefix_to_tree(["add", "extra_truck_km"])
 
     def test_depth_and_length_limits(self) -> None:
         grammar = Grammar(max_tokens=3, max_depth=1)
-        self.assertTrue(grammar.validate_expression(["add", "d_current", "d_depot"]))
+        self.assertTrue(grammar.validate_expression(["add", "extra_truck_km", "extra_drone_km"]))
         self.assertFalse(grammar.validate_expression(["add", "add", "demand", "demand", "demand"]))
         state = grammar.initial_state()
         grammar.step(state, "add")
@@ -124,7 +132,7 @@ class GrammarTests(unittest.TestCase):
         grammar = Grammar(max_tokens=31, max_depth=4)
         rng = random.Random(91)
         values = {name: rng.uniform(-2, 2) for name in grammar.vocab if name not in ARITY}
-        vector = tuple(values[name] for name in FEATURES)
+        vector = tuple(values[name] for name in DRONE_FEATURES)
         for _ in range(100):
             tree = grammar.random_tree(rng)
             self.assertAlmostEqual(compile_tree(tree)(vector), safe_evaluate(tree, values), places=10)
@@ -138,15 +146,15 @@ class TransformerTests(unittest.TestCase):
         self.model.eval()
 
     def test_causal_mask_blocks_future(self) -> None:
-        a = torch.tensor([[self.grammar.bos_id, self.grammar.token_to_id["add"], self.grammar.token_to_id["d_current"]]])
-        b = torch.tensor([[self.grammar.bos_id, self.grammar.token_to_id["add"], self.grammar.token_to_id["d_depot"]]])
+        a = torch.tensor([[self.grammar.bos_id, self.grammar.token_to_id["add"], self.grammar.token_to_id["extra_truck_km"]]])
+        b = torch.tensor([[self.grammar.bos_id, self.grammar.token_to_id["add"], self.grammar.token_to_id["extra_drone_km"]]])
         with torch.no_grad():
             logits_a, logits_b = self.model(a), self.model(b)
         self.assertTrue(torch.equal(logits_a[:, :2], logits_b[:, :2]))
 
     def test_padding_mask_is_independent(self) -> None:
-        short = torch.tensor([[self.grammar.bos_id, self.grammar.token_to_id["d_current"]]])
-        padded = torch.tensor([[self.grammar.bos_id, self.grammar.token_to_id["d_current"], self.grammar.pad_id]])
+        short = torch.tensor([[self.grammar.bos_id, self.grammar.token_to_id["extra_truck_km"]]])
+        padded = torch.tensor([[self.grammar.bos_id, self.grammar.token_to_id["extra_truck_km"], self.grammar.pad_id]])
         with torch.no_grad():
             a = self.model(short)
             b = self.model(padded, padded.eq(self.grammar.pad_id))
@@ -162,7 +170,7 @@ class TransformerTests(unittest.TestCase):
             self.assertLessEqual(tree_depth(sample.tree), self.config.max_depth)
 
     def test_teacher_forced_log_probability(self) -> None:
-        trees = ["d_current", ("add", "d_current", 1.0)]
+        trees = ["extra_truck_km", ("add", "extra_truck_km", 1.0)]
         log_probs, nll, entropy = self.model.teacher_forced(trees)
         self.assertEqual(tuple(log_probs.shape), (2,))
         self.assertTrue(torch.isfinite(log_probs).all())
@@ -177,7 +185,7 @@ class TransformerTests(unittest.TestCase):
         self.assertTrue(torch.allclose(sample.log_probability, recomputed, atol=1e-6, rtol=0))
 
     def test_guided_sampling_scores_only_the_sampled_suffix(self) -> None:
-        prefix = tuple(self.grammar.token_to_id[token] for token in ("sub", "d_current"))
+        prefix = tuple(self.grammar.token_to_id[token] for token in ("sub", "extra_truck_km"))
         state = self.grammar.initial_state()
         history = [self.grammar.bos_id]
         with torch.no_grad():
@@ -196,7 +204,7 @@ class TransformerTests(unittest.TestCase):
 
     def test_reinforce_toy_update_moves_probability(self) -> None:
         optimizer = torch.optim.Adam(self.model.parameters(), lr=0.01)
-        good, bad = "d_current", "d_depot"
+        good, bad = "extra_truck_km", "extra_drone_km"
         before = self.model.teacher_forced([good, bad])[0].detach()
         for _ in range(8):
             log_probs, _, _ = self.model.teacher_forced([good, bad])
@@ -210,8 +218,8 @@ class TransformerTests(unittest.TestCase):
     def test_additive_guidance_keeps_parent_and_scores_the_feature_choice(self) -> None:
         self.config.guided_mode = "additive_feature"
         self.config.guided_samples = 1
-        parent = ("add", "d_current", "wait_time")
-        trainer = GPRTTrainer(self.config, grammar=self.grammar, initial_trees=(parent,))
+        parent = ("add", "extra_truck_km", "service_wait")
+        trainer = GPRTTrainer(self.config, evaluator=tiny_evaluator(), grammar=self.grammar, initial_trees=(parent,))
         feature_ids = [self.grammar.token_to_id[name] for name in self.grammar.features]
         for cycle, op in enumerate(("add", "sub"), start=1):
             prefixes = trainer._guided_prefixes(cycle)
@@ -230,32 +238,20 @@ class TransformerTests(unittest.TestCase):
         self.config.max_depth = 1
         self.config.guided_mode = "additive_feature"
         self.config.guided_samples = 1
-        full = ("sub", "d_current", "wait_time")
-        trainer = GPRTTrainer(self.config, initial_trees=(full,))
+        full = ("sub", "extra_truck_km", "service_wait")
+        trainer = GPRTTrainer(self.config, evaluator=tiny_evaluator(), initial_trees=(full,))
         self.assertIsNone(trainer._guided_prefixes(1))
 
 
 class ProtocolTests(unittest.TestCase):
-    def test_process_memory_measurement_is_available(self) -> None:
-        self.assertGreater(current_process_rss_bytes(), 0)
 
-    def test_feature_set_has_normalized_lookahead_features(self) -> None:
-        instance = tiny_instance()
-        context = CandidateContext(1, 0, 0.0, 1.0, 1.0, 2.0, 3)
-        values = normalized_features(instance, context)
-        self.assertEqual(len(values), 16)
-        self.assertIn("service_time", values)
-        self.assertIn("arrival_time", values)
-        self.assertIn("remaining_vehicles", values)
-        self.assertIn("next_feasible_fraction", values)
-        self.assertIn("urgency_rank", values)
 
     def test_incomplete_train_coverage_is_rejected(self) -> None:
         config = tiny_config(cycles=1)
         train = [tiny_instance("a", "a"), tiny_instance("b", "b")]
         with tempfile.TemporaryDirectory() as temp:
             with self.assertRaisesRegex(ValueError, "covers only"):
-                GPRTTrainer(config).train(
+                GPRTTrainer(config, evaluator=tiny_evaluator()).train(
                     train,
                     [tiny_instance("val", "val")],
                     seed=1,
@@ -271,24 +267,20 @@ class ProtocolTests(unittest.TestCase):
         self.assertAlmostEqual(float(standardized.mean()), 0.0)
 
     def test_archive_quota_includes_different_batches(self) -> None:
-        from gprt_vrptw.evaluator import Fitness
-
         archive = {}
         easy, hard = tiny_instance("easy", "easy"), tiny_instance("hard", "hard")
-        record_observation(archive, "d_current", Fitness(0, 0, 1, 1, 1), 1, [easy])
-        record_observation(archive, "d_depot", Fitness(0, 0, 9, 9, 1), 2, [hard])
+        record_observation(archive, "extra_truck_km", Fitness(0, 0, 1, 1, 1), 1, [easy])
+        record_observation(archive, "extra_drone_km", Fitness(0, 0, 9, 9, 1), 2, [hard])
         chosen = quota_candidates(archive, 2)
-        self.assertEqual({item["tree"] for item in chosen}, {"d_current", "d_depot"})
+        self.assertEqual({item["tree"] for item in chosen}, {"extra_truck_km", "extra_drone_km"})
 
     def test_archive_seeds_require_common_screening_and_exclude_neural_duplicates(self) -> None:
-        from gprt_vrptw.evaluator import Fitness, FitnessEvaluator
-
         archive = {}
         old_batch = tiny_instance("old", "old")
         screening = [tiny_instance("screen", "screen")]
-        record_observation(archive, "d_current", Fitness(0, 0, 1, 1, 1), 1, [old_batch])
-        record_observation(archive, "d_depot", Fitness(0, 0, 2, 2, 1), 1, [old_batch])
-        evaluator = FitnessEvaluator()
+        record_observation(archive, "extra_truck_km", Fitness(0, 0, 1, 1, 1), 1, [old_batch])
+        record_observation(archive, "extra_drone_km", Fitness(0, 0, 2, 2, 1), 1, [old_batch])
+        evaluator = tiny_evaluator()
         self.assertEqual(
             select_archive_seeds(archive, evaluator, screening, screening, 1)[0],
             [],
@@ -300,10 +292,10 @@ class ProtocolTests(unittest.TestCase):
             screening,
             screening,
             1,
-            excluded_expressions={"d_current"},
+            excluded_expressions={"extra_truck_km"},
         )
         self.assertEqual(pool_size, 1)
-        self.assertEqual(selected, ["d_depot"])
+        self.assertEqual(selected, ["extra_drone_km"])
 
     def test_archive_seeding_replaces_random_seed_and_is_reevaluated(self) -> None:
         train = [tiny_instance("a", "a"), tiny_instance("b", "b")]
@@ -312,7 +304,7 @@ class ProtocolTests(unittest.TestCase):
         config.validation_interval = 1
         config.archive_seed_count = 1
         with tempfile.TemporaryDirectory() as temp:
-            trainer = GPRTTrainer(config)
+            trainer = GPRTTrainer(config, evaluator=tiny_evaluator())
             trainer.train(
                 train,
                 validation,
@@ -331,22 +323,6 @@ class ProtocolTests(unittest.TestCase):
             )
             self.assertEqual(len(second["archive_seed_fitness"]), 1)
 
-    def test_solution_checker_rejects_all_required_failures(self) -> None:
-        instance = tiny_instance()
-        self.assertFalse(validate_solution(instance, [(0, 1, 2, 3, 0)])["feasible"])  # overload
-        checked = validate_solution(instance, [(0, 1, 1, 0), (0, 2, 0)])
-        self.assertFalse(checked["feasible"])
-        self.assertTrue(checked["duplicates"])
-        self.assertTrue(checked["missing"])
-        self.assertFalse(validate_solution(instance, [(1, 2, 0), (0, 3, 0)])["feasible"])  # wrong depot
-        too_many = [(0, 1, 0), (0, 2, 0), (0, 3, 0)]
-        self.assertFalse(validate_solution(instance, too_many)["feasible"])  # fleet
-
-    def test_split_is_32_12_12_and_training_excludes_test(self) -> None:
-        instances = discover_instances("data/data/Solomon")
-        split = split_solomon(instances)
-        self.assertEqual([sum(v == p for v in split.values()) for p in ("train", "validation", "test")], [32, 12, 12])
-        self.assertTrue(set(k for k, v in split.items() if v == "train").isdisjoint(k for k, v in split.items() if v == "test"))
 
     def test_checkpoint_resume_is_exact(self) -> None:
         train = [tiny_instance("train", "train")]
@@ -355,9 +331,9 @@ class ProtocolTests(unittest.TestCase):
         config = tiny_config(cycles=2)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            full = GPRTTrainer(config)
+            full = GPRTTrainer(config, evaluator=tiny_evaluator())
             result_full = full.train(train, validation, seed=77, output_dir=root / "full", split_manifest=manifest)
-            interrupted = GPRTTrainer(config)
+            interrupted = GPRTTrainer(config, evaluator=tiny_evaluator())
             save_checkpoint = interrupted.save_checkpoint
 
             def interrupt_after_checkpoint(path, seed, split_manifest):
@@ -371,7 +347,7 @@ class ProtocolTests(unittest.TestCase):
                         train, validation, seed=77, output_dir=root / "resume",
                         split_manifest=manifest,
                     )
-            resumed = GPRTTrainer(config)
+            resumed = GPRTTrainer(config, evaluator=tiny_evaluator())
             result_resumed = resumed.train(
                 train,
                 validation,
@@ -400,7 +376,7 @@ class ProtocolTests(unittest.TestCase):
             states = []
             trees = []
             for index in range(2):
-                trainer = GPRTTrainer(config)
+                trainer = GPRTTrainer(config, evaluator=tiny_evaluator())
                 result = trainer.train(
                     train,
                     validation,

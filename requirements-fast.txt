@@ -1,3 +1,0 @@
--r requirements.txt
-numba==0.64.0
-llvmlite==0.46.0

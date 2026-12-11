@@ -23,7 +23,7 @@ Bộ `data/Dataset_DVRPTW_drone_GP_RNN/` có 56 instance 100 khách, 60 instance
 | `LaunchTime`, `RecoveryTime`, `Endurance` | 1, 1 và 30 phút. Endurance tính từ lúc bắt đầu phóng đến hết thu hồi, gồm bay, chờ, giao và đồng bộ |
 | `ServiceWindow` | 5 phút trong metadata setting. Cửa sổ áp dụng khi mô phỏng lấy từ `open`, `close` của CSV |
 
-Dữ liệu release đến từ CSV. Các tham số tỷ lệ release/hủy của Solomon là cấu hình cho bộ kịch bản Solomon. Mô hình xe tải–drone hiện dùng tốc độ và thời lượng phục vụ cố định, một drone hoạt động tại một thời điểm trên mỗi xe và thời gian thu hồi xác định theo lịch. [File setting](../data/Dataset_DVRPTW_drone_GP_RNN/dvrptw-setting.txt) · [Kiểm tra lịch](../dvrpsim_drone/routing.py)
+CSV quy định giờ công bố và hạn giao. Đơn hết hạn mà chưa được giao được tính vào số đơn chưa phục vụ. Mô hình xe tải–drone hiện dùng tốc độ và thời lượng phục vụ cố định, một drone hoạt động tại một thời điểm trên mỗi xe và thời gian thu hồi xác định theo lịch. [File setting](../data/Dataset_DVRPTW_drone_GP_RNN/dvrptw-setting.txt) · [Kiểm tra lịch](../dvrpsim_drone/routing.py)
 
 ## Điều phối theo sự kiện
 
@@ -50,7 +50,7 @@ Terminal được đo sau khi tính lịch ứng viên. `horizon` là hạn về
 
 ## Chia tập theo tọa độ
 
-Với bộ 100 khách, bốn nhóm tọa độ được sắp theo hash của tập tọa độ. `--fold 0..3` chọn một nhóm test, nhóm liền sau theo vòng làm validation, hai nhóm còn lại làm train. Preset chính dùng 10 cycle, đủ cho fold lớn nhất với 39 instance train và batch 4. Bộ 200/400 có 120 instance transfer và được đánh giá riêng.
+Với bộ 100 khách, bốn nhóm tọa độ được sắp theo hash của tập tọa độ. `--fold 0..3` chọn một nhóm test, nhóm liền sau theo vòng làm validation, hai nhóm còn lại làm train. Preset chính dùng quần thể 32 cây, 6 mẫu Transformer, 32 cycle và batch 4. Bộ 200/400 có 120 instance transfer và được đánh giá riêng.
 
 | Fold | Nhóm test | Train | Validation | Test |
 |---:|---|---:|---:|---:|
