@@ -3,43 +3,21 @@ from __future__ import annotations
 import json
 import random
 import time
-from typing import TYPE_CHECKING
+from typing import NamedTuple, TYPE_CHECKING
 
 from .instances import VRPTWInstance
 
 from .config import GPRTConfig
 from .evaluator import Evaluator
-from .grammar import Grammar, Tree, prefix_to_tree, simplify_tree, tree_to_prefix, tree_to_string
-from .selection import record_observation, screen_archive, select_archive_seeds
+from .grammar import (
+    Grammar, Tree, replace_subtree, simplify_tree, subtree_at, tree_paths, tree_to_prefix, tree_to_string,
+)
+from .improvement import EditSite, edit_contexts, edit_features, edit_log, site_options
+from .selection import Archive, instance_set_id, record_observation, select_archive_seeds, validation_candidates
 from .splits import stratified_batches, stratified_sample
 
 if TYPE_CHECKING:
     from .evaluator import Fitness
-
-
-def _paths(tree: Tree, prefix: tuple[int, ...] = ()) -> list[tuple[int, ...]]:
-    paths = [prefix]
-    if isinstance(tree, tuple):
-        for index, child in enumerate(tree[1:], 1):
-            paths.extend(_paths(child, prefix + (index,)))
-    return paths
-
-
-def _at(tree: Tree, path: tuple[int, ...]) -> Tree:
-    node = tree
-    for index in path:
-        assert isinstance(node, tuple)
-        node = node[index]
-    return node
-
-
-def _replace(tree: Tree, path: tuple[int, ...], replacement: Tree) -> Tree:
-    if not path:
-        return replacement
-    assert isinstance(tree, tuple)
-    values = list(tree)
-    values[path[0]] = _replace(values[path[0]], path[1:], replacement)
-    return tuple(values)
 
 
 def valid(tree: Tree, grammar: Grammar) -> bool:
@@ -48,17 +26,17 @@ def valid(tree: Tree, grammar: Grammar) -> bool:
 
 def crossover(a: Tree, b: Tree, rng: random.Random, grammar: Grammar) -> Tree:
     for _ in range(20):
-        path = rng.choice(_paths(a))
-        donors = _paths(b)
-        child = simplify_tree(_replace(a, path, _at(b, rng.choice(donors))))
+        path = rng.choice(tree_paths(a))
+        donors = tree_paths(b)
+        child = simplify_tree(replace_subtree(a, path, subtree_at(b, rng.choice(donors))))
         if valid(child, grammar):
             return child
     return a
 def mutate(tree: Tree, rng: random.Random, grammar: Grammar) -> Tree:
     for _ in range(20):
-        path = rng.choice(_paths(tree))
+        path = rng.choice(tree_paths(tree))
         replacement = grammar.random_tree(rng, grow=True)
-        child = simplify_tree(_replace(tree, path, replacement))
+        child = simplify_tree(replace_subtree(tree, path, replacement))
         if valid(child, grammar):
             return child
     return tree
@@ -125,6 +103,73 @@ def evolve_population(
     return population, archive, generation_best
 
 
+class ParentPool(NamedTuple):
+    population: list[Tree]
+    scores: dict[str, Fitness]
+    history: list[Fitness]
+    contexts: list[tuple[str, Tree]]
+    archive_seeds: list[Tree]
+    archive_pool_size: int
+    random_seeds: list[Tree]
+
+
+def evolve_parents(
+    archive: Archive,
+    evaluator: Evaluator,
+    screening: list[VRPTWInstance],
+    initial_trees: tuple[Tree, ...],
+    batch: list[VRPTWInstance],
+    rng: random.Random,
+    grammar: Grammar,
+    config: GPRTConfig,
+) -> ParentPool:
+    """Run GP before editing. All reference scores come from this batch."""
+    old, pool_size = select_archive_seeds(
+        archive, evaluator, screening, screening[:config.behavior_probe_size],
+        config.archive_seed_count,
+        excluded_expressions={tree_to_string(tree) for tree in initial_trees},
+    )
+    seeds = old + list(initial_trees)
+    random_seeds = []
+    while len(seeds) < config.population_size:
+        tree = grammar.random_tree(rng, grow=len(seeds) % 2 == 0)
+        random_seeds.append(tree)
+        seeds.append(tree)
+    # Guarantee an editable fallback even if the final population fills the grammar.
+    if not any(not isinstance(tree, tuple) for tree in seeds) and random_seeds:
+        seeds[-1] = random_seeds[-1] = rng.choice(grammar.features)
+    population, scores, history = evolve_population(seeds, batch, evaluator, rng, grammar, config)
+    # Include scored initial parents too. Simplification can change their expression.
+    candidates = dict.fromkeys([*population, *map(simplify_tree, seeds)])
+    ranked = sorted(
+        [(scores[tree_to_string(tree)], tree) for tree in candidates],
+        key=lambda item: (item[0], tree_to_string(item[1])),
+    )
+    contexts = edit_contexts(ranked, grammar, config.transformer_samples)
+    return ParentPool(population, scores, history, contexts, old, pool_size, random_seeds)
+
+
+def screen_elites(
+    pairs: list[tuple[Fitness, Tree]],
+    evaluator: Evaluator,
+    screening: list[VRPTWInstance],
+    config: GPRTConfig,
+    archive: Archive,
+) -> list[tuple[Fitness, Tree]]:
+    top = sorted(pairs, key=lambda item: item[0])[:config.elite_screening_candidates]
+    screened = sorted(
+        [(evaluator.fitness(tree, screening, phase="screening"), tree) for _, tree in top],
+        key=lambda item: (item[0], tree_to_string(item[1])),
+    )
+    if config.reuse_screened_elites:
+        screening_id = instance_set_id(screening)
+        for fitness, tree in screened:
+            entry = archive[tree_to_string(tree)]
+            entry["screening_fitness"] = fitness
+            entry["screening_batch_id"] = screening_id
+    return screened
+
+
 def run_gp_baseline(
     train: list[VRPTWInstance],
     validation: list[VRPTWInstance],
@@ -146,49 +191,71 @@ def run_gp_baseline(
             f"cycles={config.cycles} covers only {config.cycles}/{len(batches)} training batches"
         )
     screening = stratified_sample(train, config.screening_train_size)
-    archive: dict[str, dict[str, Any]] = {}
+    archive: Archive = {}
     best_tree: Tree | None = None
     best_validation: Fitness | None = None
+    validated = set() if config.reserve_initial_validation else None
+    edit_rng = random.Random(seed)
     for cycle in range(1, config.cycles + 1):
         cycle_started = time.perf_counter()
         batch = batches[(cycle - 1) % len(batches)]
-        old_elites, _ = select_archive_seeds(
-            archive, evaluator, screening, screening[:config.behavior_probe_size],
-            config.archive_seed_count,
-        )
-        seeds = old_elites + list(initial_trees)
-        while len(seeds) < config.population_size:
-            seeds.append(grammar.random_tree(rng, grow=len(seeds) % 2 == 0))
-        population, _, _ = evolve_population(
-            seeds,
-            batch,
-            evaluator,
-            rng,
-            grammar,
-            config,
-        )
-        for tree in population:
-            fitness = evaluator.fitness(tree, batch)
-            record_observation(archive, tree, fitness, cycle, batch)
-        # Match GPRT's additional on-policy fitness requests. GP receives
-        # these as ordinary random exploration candidates, so the budget is both
-        # equal and usable by the baseline search.
-        for _ in range(config.transformer_samples):
-            tree = grammar.random_tree(rng, grow=True)
-            fitness = evaluator.fitness(tree, batch)
-            record_observation(archive, tree, fitness, cycle, batch)
-        if cycle % config.validation_interval == 0 or cycle == config.cycles:
-            candidates = screen_archive(
-                archive, evaluator, screening, config.validation_candidates
+        edits = []
+        if config.advantage_mode == "parent_delta":
+            # Same GP, grammar, edit slots and screening as the learned editor.
+            pool = evolve_parents(
+                archive, evaluator, screening, initial_trees, batch, rng, grammar, config
             )
-            for _, item in candidates:
-                tree = item["tree"]
+            children, sites = [], []
+            for op, parent in pool.contexts:
+                if config.learn_edit_sites:
+                    choices = site_options(pool.contexts, grammar, op)
+                    rank = edit_rng.randrange(len(choices))
+                    parent = list(choices)[rank]
+                    path = edit_rng.choice(list(choices[parent].values()))
+                    site = EditSite(parent, rank + 1, path)
+                    feature = edit_rng.choice(edit_features(grammar, op, subtree_at(parent, path)))
+                    children.append(site.apply(op, feature))
+                    sites.append(site)
+                else:
+                    children.append((op, parent, edit_rng.choice(edit_features(grammar, op, parent))))
+            fitnesses = [evaluator.fitness(tree, batch) for tree in children]
+            edits = edit_log(pool.contexts, children, fitnesses, pool.scores, batch, sites or None)
+            pairs = [(pool.scores[tree_to_string(t)], t) for t in pool.population]
+            pairs.extend(zip(fitnesses, children))
+            for fitness, tree in pairs:
+                record_observation(archive, tree, fitness, cycle, batch)
+            screen_elites(pairs, evaluator, screening, config, archive)
+        else:
+            old_elites, _ = select_archive_seeds(
+                archive, evaluator, screening, screening[:config.behavior_probe_size],
+                config.archive_seed_count,
+            )
+            seeds = old_elites + list(initial_trees)
+            while len(seeds) < config.population_size:
+                seeds.append(grammar.random_tree(rng, grow=len(seeds) % 2 == 0))
+            population, _, _ = evolve_population(seeds, batch, evaluator, rng, grammar, config)
+            for tree in population:
+                fitness = evaluator.fitness(tree, batch)
+                record_observation(archive, tree, fitness, cycle, batch)
+            # Match the extra on-policy requests with random exploration.
+            for _ in range(config.transformer_samples):
+                tree = grammar.random_tree(rng, grow=True)
+                fitness = evaluator.fitness(tree, batch)
+                record_observation(archive, tree, fitness, cycle, batch)
+        if cycle % config.validation_interval == 0 or cycle == config.cycles:
+            candidates = validation_candidates(
+                archive, evaluator, screening, config.validation_candidates, initial_trees, validated
+            )
+            for tree in candidates:
                 fitness = evaluator.fitness(tree, validation, phase="validation")
+                if validated is not None:
+                    validated.add(tree)
                 if best_validation is None or fitness < best_validation:
                     best_tree, best_validation = tree, fitness
         if progress:
             print(json.dumps({
                 "method": "gp", "cycle": cycle,
+                **({"edits": edits} if edits else {}),
                 "validation_fitness": list(best_validation) if best_validation is not None else None,
                 "best_expression": tree_to_string(best_tree) if best_tree is not None else None,
                 "wall_seconds": time.perf_counter() - cycle_started,

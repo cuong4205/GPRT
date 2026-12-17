@@ -7,3 +7,5 @@ tmp/
 .venv/
 .pytest_cache/
 /data/data/Solomon/
+thesis_latex/
+docs/

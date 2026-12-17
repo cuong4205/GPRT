@@ -99,6 +99,31 @@ def screen_archive(
     )[:limit]
 
 
+def validation_candidates(
+    archive: Archive,
+    evaluator: Evaluator,
+    screening: list[VRPTWInstance],
+    limit: int,
+    initial_trees: tuple[Tree, ...],
+    validated: set[Tree] | None,
+) -> list[Tree]:
+    """Reserve the first slots for known rules. Only train scores order later candidates."""
+    if validated is not None and len(set(initial_trees)) > limit:
+        raise ValueError("Initial rules exceed the validation budget")
+    # Keep the same train screening calls and archive updates for either selector.
+    current = screen_archive(archive, evaluator, screening, limit)
+    if validated is None:
+        return [item["tree"] for _, item in current]
+    screen_id = instance_set_id(screening)
+    ranked = sorted(
+        (entry for entry in archive.values()
+         if entry.get("screening_batch_id") == screen_id and entry["screening_fitness"] is not None),
+        key=lambda item: (item["screening_fitness"], tree_to_string(item["tree"])),
+    )
+    ordered = dict.fromkeys([*initial_trees, *(entry["tree"] for entry in ranked)])
+    return [tree for tree in ordered if tree not in validated][:limit]
+
+
 def select_archive_seeds(
     archive: Archive,
     evaluator: Evaluator,

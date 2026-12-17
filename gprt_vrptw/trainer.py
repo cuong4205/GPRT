@@ -21,11 +21,12 @@ from .evaluator import (
     behavior_fingerprint,
     rank_rewards,
 )
-from .gp import evolve_population
+from .gp import evolve_parents, evolve_population, screen_elites
 from .grammar import Grammar, Tree, tree_depth, tree_size, tree_to_prefix, tree_to_string
-from .selection import record_observation, screen_archive, select_archive_seeds
+from .improvement import customer_total, edit_log, edit_reward, improvement
+from .selection import record_observation, select_archive_seeds, validation_candidates
 from .splits import stratified_batches, stratified_sample
-from .transformer import CausalTransformer
+from .transformer import CausalTransformer, GeneratedExpression
 
 if TYPE_CHECKING:
     from .evaluator import Fitness
@@ -108,7 +109,7 @@ def _behaviorally_diverse_elites(
     scored_trees: list[tuple[Fitness, Tree]],
     count: int,
     probe: list[VRPTWInstance],
-    evaluator: FitnessEvaluator,
+    evaluator: Evaluator,
 ) -> list[Tree]:
     selected: list[Tree] = []
     fingerprints: set[tuple[tuple[tuple[int, ...], ...], ...]] = set()
@@ -127,6 +128,23 @@ def _behaviorally_diverse_elites(
     return selected
 
 
+def weighted_elite_nll(
+    log_probs: torch.Tensor,
+    trees: list[Tree],
+    screened: list[tuple[Fitness, Tree]],
+    customers: int,
+) -> tuple[torch.Tensor, list[float]]:
+    """Compare elites on the same screen, then weight each tree's mean token loss."""
+    scores = {tree: score for score, tree in screened}
+    reference = max(scores.values())
+    weights = [1.0 + max(0.0, improvement(scores[tree], reference, customers)) for tree in trees]
+    total = sum(weights)
+    weights = [w / total for w in weights]
+    # EOS is forced by the grammar and contributes zero log probability.
+    lengths = log_probs.new_tensor([tree_size(tree) for tree in trees])
+    return -(log_probs / lengths * log_probs.new_tensor(weights)).sum(), weights
+
+
 class GPRTTrainer:
     def __init__(self, config: GPRTConfig, *, evaluator: Evaluator, device: str = "cpu",
                  grammar: Grammar | None = None, initial_trees: tuple[Tree, ...] = ()):
@@ -134,6 +152,9 @@ class GPRTTrainer:
         self.config = config
         self.grammar = grammar if grammar is not None else Grammar(config.max_tokens, config.max_depth)
         self.initial_trees = initial_trees
+        if config.reserve_initial_validation and len(set(initial_trees)) > config.validation_candidates:
+            raise ValueError("Initial rules exceed the validation budget")
+        self.validated: set[Tree] | None = set() if config.reserve_initial_validation else None
         if len(initial_trees) + config.archive_seed_count > config.population_size - config.transformer_samples:
             raise ValueError("Initial and archive seeds must fit the non-neural population slots")
         if any(not self.grammar.validate_expression(tree_to_prefix(tree)) for tree in initial_trees):
@@ -159,24 +180,73 @@ class GPRTTrainer:
         screening: list[VRPTWInstance],
         validation: list[VRPTWInstance],
     ) -> tuple[Fitness, Tree]:
-        candidates = screen_archive(
-            self.archive,
-            self.evaluator,
-            screening,
-            self.config.validation_candidates,
+        candidates = validation_candidates(
+            self.archive, self.evaluator, screening, self.config.validation_candidates,
+            self.initial_trees, self.validated,
         )
         if not candidates:
+            if self.best_tree is not None and self.best_validation_fitness is not None:
+                return self.best_validation_fitness, self.best_tree
             raise RuntimeError("Candidate archive is empty at validation")
         evaluated = [
-            (
-                self.evaluator.fitness(
-                    item["tree"], validation, phase="validation"
-                ),
-                item["tree"],
-            )
-            for _, item in candidates
+            (self.evaluator.fitness(tree, validation, phase="validation"), tree)
+            for tree in candidates
         ]
+        if self.validated is not None:
+            self.validated.update(candidates)
         return min(evaluated, key=lambda item: item[0])
+
+    def _root_prefix(self, op: str, parent: Tree) -> tuple[int, ...]:
+        return (self.grammar.token_to_id[op], *self.grammar.encode_expression(parent, False))
+
+    def _online_edits(
+        self,
+        contexts: list[tuple[str, Tree]],
+        scores: dict[str, Fitness],
+        batch: list[VRPTWInstance],
+    ) -> tuple[list[GeneratedExpression], list[Fitness], list[tuple[float, float]], float]:
+        """Use each conditional action once, then resample from the updated policy."""
+        samples, fitnesses, updates = [], [], []
+        customers = customer_total(batch)
+        gp_best = min(scores.values())
+        evaluation_seconds = 0.0
+        # No dropout during action selection. Adam remains dedicated to imitation.
+        self.model.eval()
+        try:
+            for op, parent in contexts:
+                if self.config.learn_edit_sites:
+                    sample = self.model.sample_edit(op, contexts)
+                    assert sample.site is not None
+                    parent = sample.site.parent
+                else:
+                    sample = self.model.generate(1, prefixes=[self._root_prefix(op, parent)])[0]
+                start = time.perf_counter()
+                score = self.evaluator.fitness(sample.tree, batch)
+                evaluation_seconds += time.perf_counter() - start
+                reference = scores[tree_to_string(parent)]
+                gain = edit_reward(self.config.edit_reward, score, reference, gp_best, customers, len(batch))
+                # Limit the influence of outliers while favoring successful edits.
+                weight = min(1.0, max(-0.5, gain)) if self.config.use_reinforce else 0.0
+                norm = 0.0
+                if weight:
+                    self.model.zero_grad(set_to_none=True)
+                    sample.log_probability.backward()
+                    norm = float(torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(), self.config.gradient_clip, error_if_nonfinite=True
+                    ))
+                    # Clip the score gradient before weighting to preserve small gains.
+                    with torch.no_grad():
+                        for parameter in self.model.parameters():
+                            if parameter.grad is not None:
+                                parameter.add_(parameter.grad, alpha=self.config.online_edit_lr * weight)
+                sample.log_probability = sample.log_probability.detach()
+                sample.entropy = sample.entropy.detach()
+                updates.append((weight, norm))
+                samples.append(sample)
+                fitnesses.append(score)
+        finally:
+            self.model.train()
+        return samples, fitnesses, updates, evaluation_seconds
 
     def _state(self, seed: int, split_manifest: dict[str, str]) -> dict[str, Any]:
         return {
@@ -198,6 +268,7 @@ class GPRTTrainer:
             "screening_instance_names": self.screening_instance_names,
             "best_validation_fitness": self.best_validation_fitness,
             "best_validation_heuristic": self.best_tree,
+            "validated": self.validated,
             "seed": seed,
             "rng_state": {
                 "python_global": random.getstate(),
@@ -216,7 +287,13 @@ class GPRTTrainer:
 
     def load_checkpoint(self, path: Path) -> int:
         state = torch.load(path, map_location=self.device, weights_only=False)
-        if state["config"] != self.config.to_dict():
+        checkpoint_config = {
+            "reuse_screened_elites": False, "gain_weighted_elites": False,
+            "reserve_initial_validation": False, "online_edit_lr": 0.0, "use_reinforce": True,
+            "learn_edit_sites": False, "edit_reward": "parent",
+            **state["config"]
+        }
+        if checkpoint_config != self.config.to_dict():
             raise ValueError("Resume config differs from checkpoint config")
         if state["vocabulary"] != list(self.grammar.vocab):
             raise ValueError("Checkpoint vocabulary differs from current grammar")
@@ -234,6 +311,7 @@ class GPRTTrainer:
         self.screening_instance_names = tuple(state["screening_instance_names"])
         self.best_validation_fitness = state["best_validation_fitness"]
         self.best_tree = state["best_validation_heuristic"]
+        self.validated = state.get("validated")
         self.evaluator.cache = state["evaluator_cache"]
         self.evaluator.stats = state["evaluator_stats"]
         random.setstate(state["rng_state"]["python_global"])
@@ -290,6 +368,7 @@ class GPRTTrainer:
         if self.screening_instance_names and self.screening_instance_names != expected_screening_names:
             raise ValueError("Resume screening set differs from checkpoint")
         self.screening_instance_names = expected_screening_names
+        edit_mode = self.config.advantage_mode == "parent_delta"
         behavior_probe = screening_instances[: self.config.behavior_probe_size]
         last_checkpoint = output_dir / "last.pt"
         best_checkpoint = output_dir / "best.pt"
@@ -300,96 +379,133 @@ class GPRTTrainer:
             batch = batches[(cycle - 1) % len(batches)]
             self.seen_training_instances.update(instance.name.lower() for instance in batch)
             self.model.train()
+            contexts = []
+            if edit_mode:
+                gp_started = time.perf_counter()
+                pool = evolve_parents(
+                    self.archive, self.evaluator, screening_instances, self.initial_trees,
+                    batch, self.rng, self.grammar, self.config,
+                )
+                final_population, gp_scores = pool.population, pool.scores
+                generation_best, contexts = pool.history, pool.contexts
+                archive_seed_trees, archive_seed_pool_size = pool.archive_seeds, pool.archive_pool_size
+                random_seed_trees = pool.random_seeds
+                gp_seconds = time.perf_counter() - gp_started
             transformer_started = time.perf_counter()
-            if self.config.guided_samples:
-                prefixes = self._guided_prefixes(cycle)
-                samples = self.model.generate(self.config.transformer_samples, prefixes=prefixes)
+            online_updates = []
+            evaluation_seconds = 0.0
+            if self.config.online_edit_lr:
+                samples, initial_fitness, online_updates, evaluation_seconds = self._online_edits(
+                    contexts, gp_scores, batch
+                )
             else:
-                samples = self.model.generate(self.config.transformer_samples, greedy=False)
-            transformer_sample_seconds = time.perf_counter() - transformer_started
+                prefixes = None
+                if edit_mode:
+                    prefixes = [self._root_prefix(op, parent) for op, parent in contexts]
+                elif self.config.guided_samples:
+                    prefixes = self._guided_prefixes(cycle)
+                samples = self.model.generate(self.config.transformer_samples, prefixes=prefixes)
+            transformer_sample_seconds = time.perf_counter() - transformer_started - evaluation_seconds
             on_policy_trees = [sample.tree for sample in samples]
 
             neural_expressions = {tree_to_string(tree) for tree in on_policy_trees}
-            neural_seed_trees = list(on_policy_trees)
-            archive_seed_trees, archive_seed_pool_size = select_archive_seeds(
-                self.archive,
-                self.evaluator,
-                screening_instances,
-                behavior_probe,
-                self.config.archive_seed_count,
-                excluded_expressions=neural_expressions,
-            )
-            seeds = neural_seed_trees + archive_seed_trees + list(self.initial_trees)
-            random_seed_trees: list[Tree] = []
-            while len(seeds) < self.config.population_size:
-                tree = self.grammar.random_tree(self.rng, grow=len(seeds) % 2 == 0)
-                seeds.append(tree)
-                random_seed_trees.append(tree)
+            if not edit_mode:
+                excluded_archive_expressions = neural_expressions
+                if self.config.reuse_screened_elites:
+                    excluded_archive_expressions = neural_expressions | {
+                        tree_to_string(tree) for tree in self.initial_trees
+                    }
+                archive_seed_trees, archive_seed_pool_size = select_archive_seeds(
+                    self.archive, self.evaluator, screening_instances, behavior_probe,
+                    self.config.archive_seed_count, excluded_expressions=excluded_archive_expressions,
+                )
+                seeds = on_policy_trees + archive_seed_trees + list(self.initial_trees)
+                random_seed_trees = []
+                while len(seeds) < self.config.population_size:
+                    tree = self.grammar.random_tree(self.rng, grow=len(seeds) % 2 == 0)
+                    seeds.append(tree)
+                    random_seed_trees.append(tree)
+                gp_started = time.perf_counter()
+                final_population, gp_scores, generation_best = evolve_population(
+                    seeds, batch, self.evaluator, self.rng, self.grammar, self.config
+                )
+                gp_seconds = time.perf_counter() - gp_started
 
-            gp_started = time.perf_counter()
-            final_population, gp_scores, generation_best = evolve_population(
-                seeds, batch, self.evaluator, self.rng, self.grammar, self.config
+            if not online_updates:
+                initial_fitness = [self.evaluator.fitness(tree, batch) for tree in on_policy_trees]
+            # Reuse GP scores in edit mode instead of requesting the final generation twice.
+            final_fitness = (
+                [gp_scores[tree_to_string(tree)] for tree in final_population] if edit_mode
+                else [self.evaluator.fitness(tree, batch) for tree in final_population]
             )
-            gp_seconds = time.perf_counter() - gp_started
-
-            initial_fitness = [self.evaluator.fitness(tree, batch) for tree in on_policy_trees]
-            final_fitness = [self.evaluator.fitness(tree, batch) for tree in final_population]
             for tree, fitness in zip(on_policy_trees, initial_fitness):
                 record_observation(self.archive, tree, fitness, cycle, batch)
             for tree, fitness in zip(final_population, final_fitness):
                 record_observation(self.archive, tree, fitness, cycle, batch)
 
-            # Only current-policy samples define the REINFORCE rank pool. GP
-            # individuals are off-policy and cannot move a neural sample's reward.
-            # For guided rows, the policy samples the suffix under a fixed prefix.
-            all_rewards = rank_rewards(initial_fitness)
+            # Keep parent gain comparable across reward modes and RL controls.
+            edits = []
+            if edit_mode:
+                edits = edit_log(contexts, on_policy_trees, initial_fitness, gp_scores, batch,
+                                 sites=[sample.site for sample in samples], reward_mode=self.config.edit_reward)
+                if online_updates:
+                    for row, (weight, norm) in zip(edits, online_updates, strict=True):
+                        row.update(policy_weight=weight, score_gradient_norm=norm)
+                all_rewards = [row.get("reward", row["gain"]) for row in edits]
+            else:
+                all_rewards = rank_rewards(initial_fitness)
             rewards = torch.tensor(
-                all_rewards[: len(samples)], dtype=torch.float32, device=self.device
+                all_rewards, dtype=torch.float32, device=self.device
             ).detach()
             reward_mean = float(rewards.mean().item())
             reward_std = float(rewards.std(unbiased=False).item())
-            baseline_for_loss = (
-                reward_mean
-                if self.config.advantage_mode == "batch_standardize" or self.baseline is None
-                else self.baseline
-            )
-            advantages = normalized_advantages(
-                rewards, baseline_for_loss, self.config.advantage_mode
-            )
+            if edit_mode:
+                baseline_for_loss = 0.0
+                advantages = rewards
+            else:
+                baseline_for_loss = (
+                    reward_mean
+                    if self.config.advantage_mode == "batch_standardize" or self.baseline is None
+                    else self.baseline
+                )
+                advantages = normalized_advantages(
+                    rewards, baseline_for_loss, self.config.advantage_mode
+                )
             log_probs = torch.stack([sample.log_probability for sample in samples])
             sample_entropy = torch.stack([sample.entropy for sample in samples]).mean()
-            policy_loss = -(advantages * log_probs).mean()
+            if online_updates:
+                advantages = rewards.new_tensor([weight for weight, _ in online_updates])
+            policy_loss = -(advantages * log_probs).mean() * float(self.config.use_reinforce)
 
             elite_count = max(1, math.ceil(len(final_population) * self.config.elite_fraction))
-            batch_elite_pairs = sorted(
-                zip(final_fitness, final_population), key=lambda item: item[0]
-            )[: self.config.elite_screening_candidates]
-            # Avoid imitating a tree merely because it met an easy current batch.
-            screened_elites = sorted(
-                [
-                    (
-                        self.evaluator.fitness(
-                            tree, screening_instances, phase="screening"
-                        ),
-                        tree,
-                    )
-                    for _, tree in batch_elite_pairs
-                ],
-                key=lambda item: (item[0], tree_to_string(item[1])),
+            pairs = list(zip(final_fitness, final_population))
+            if edit_mode:
+                pairs.extend(zip(initial_fitness, on_policy_trees))
+            screened_elites = screen_elites(
+                pairs, self.evaluator, screening_instances, self.config, self.archive
             )
             elite_trees = _behaviorally_diverse_elites(
                 screened_elites, elite_count, screening_instances, self.evaluator
             )
             transformer_train_started = time.perf_counter()
-            _, elite_nll, teacher_entropy = self.model.teacher_forced(elite_trees)
-            entropy = 0.5 * (sample_entropy + teacher_entropy)
+            elite_log_probs, elite_nll, teacher_entropy = self.model.teacher_forced(elite_trees)
+            elite_weights = None
+            if self.config.gain_weighted_elites:
+                elite_nll, elite_weights = weighted_elite_nll(
+                    elite_log_probs, elite_trees, screened_elites, customer_total(screening_instances)
+                )
+            entropy = teacher_entropy if online_updates else 0.5 * (sample_entropy + teacher_entropy)
             weighted_elite_loss = self.config.alpha * elite_nll
-            loss = policy_loss + weighted_elite_loss - self.config.beta * entropy
+            # Online actions have already been consumed. Never replay them in Adam.
+            joint_policy = elite_nll * 0.0 if online_updates else policy_loss
+            loss = joint_policy + weighted_elite_loss - self.config.beta * entropy
             parameters = [parameter for parameter in self.model.parameters() if parameter.requires_grad]
             policy_gradient_norm, elite_gradient_norm, gradient_cosine = _branch_gradient_metrics(
-                policy_loss, weighted_elite_loss, parameters
+                joint_policy, weighted_elite_loss, parameters
             )
-            # Optimizer for reinforcement learning
+            if online_updates:
+                policy_gradient_norm = sum(abs(w) * n for w, n in online_updates) / len(online_updates)
+                gradient_cosine = None
 
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -403,6 +519,7 @@ class GPRTTrainer:
             )
 
             validation_fitness: Fitness | None = None
+            previously_validated = set(self.validated or ())
             did_validate = cycle % self.config.validation_interval == 0 or cycle == self.config.cycles
             if did_validate:
                 validation_fitness, validation_tree = self._validate(
@@ -413,7 +530,7 @@ class GPRTTrainer:
                     self.best_tree = validation_tree
 
             self.completed_cycles = cycle
-            current_best = min(final_fitness)
+            current_best, current_tree = min(pairs, key=lambda item: item[0])
             population_expressions = [tree_to_string(tree) for tree in final_population]
             behavior_fingerprints = [
                 behavior_fingerprint(tree, behavior_probe, self.evaluator)
@@ -438,7 +555,7 @@ class GPRTTrainer:
                 for tree in archive_seed_trees
                 if tree_to_string(tree) in gp_scores
             ]
-            reward_counts = Counter(initial_fitness)
+            reward_counts = Counter(all_rewards)
             tied_pairs = sum(count * (count - 1) // 2 for count in reward_counts.values())
             total_pairs = len(initial_fitness) * (len(initial_fitness) - 1) // 2
             stats = _stats_delta(stats_before, self.evaluator.stats)
@@ -467,22 +584,22 @@ class GPRTTrainer:
                 "feasibility_rate": 1.0 - current_best.infeasible_instances / len(batch),
                 "mean_vehicles": current_best.mean_vehicles,
                 "mean_normalized_distance": current_best.mean_normalized_distance,
-                "best_expression": tree_to_string(final_population[final_fitness.index(current_best)]),
-                "expression_length": tree_size(final_population[final_fitness.index(current_best)]),
-                "expression_depth": tree_depth(final_population[final_fitness.index(current_best)]),
+                "best_expression": tree_to_string(current_tree),
+                "expression_length": tree_size(current_tree),
+                "expression_depth": tree_depth(current_tree),
                 "population_diversity": len(set(population_expressions)) / len(population_expressions),
                 "behavior_diversity": len(set(behavior_fingerprints)) / len(behavior_fingerprints),
                 "seen_training_instances": len(self.seen_training_instances),
                 "training_coverage": len(self.seen_training_instances) / len(train_instances),
                 "gradient_step": cycle,
                 "neural_unique_samples": len(neural_expressions),
-                "neural_seed_count": len(neural_seed_trees),
+                "neural_seed_count": 0 if edit_mode else len(on_policy_trees),
                 "archive_seed_pool_size": archive_seed_pool_size,
                 "archive_seed_count": len(archive_seed_trees),
                 "archive_seed_fitness": archive_seed_fitness,
                 "random_seed_count": len(random_seed_trees),
-                "initial_seed_count": len(seeds),
-                "neural_direct_survival_rate": (
+                "initial_seed_count": self.config.population_size,
+                "neural_direct_survival_rate": None if edit_mode else (
                     sum(expression in neural_expressions for expression in population_expressions)
                     / len(population_expressions)
                 ),
@@ -511,6 +628,20 @@ class GPRTTrainer:
                 "gradient_cosine": gradient_cosine,
                 "gp_generation_best": [list(value) for value in generation_best],
             }
+            if edit_mode or self.config.gain_weighted_elites:
+                log.update({
+                    "edits": edits,
+                    "gp_best_before_edits": list(min(gp_scores.values())) if edits else None,
+                    "screened_elites": [[tree_to_string(t), list(f)] for f, t in screened_elites],
+                    "elite_trees": [tree_to_string(t) for t in elite_trees],
+                    "elite_weights": elite_weights,
+                })
+            if self.config.learn_edit_sites:
+                log["edit_parents"] = list(dict.fromkeys(tree_to_string(t) for _, t in contexts))
+            if self.validated is not None:
+                log["validated_now"] = sorted(tree_to_string(t) for t in self.validated - previously_validated)
+            if online_updates:
+                log["online_steps"] = sum(weight != 0.0 for weight, _ in online_updates)
             self.logs.append(log)
             self.save_checkpoint(last_checkpoint, seed, split_manifest)
             if did_validate and self.best_tree is not None and validation_fitness == self.best_validation_fitness:
@@ -611,6 +742,7 @@ class GPRTTrainer:
                 self.logs[-1]["training_coverage"] if self.logs else 0.0
             ),
             "gradient_steps": self.completed_cycles,
+            "online_steps": sum(row.get("online_steps", 0) for row in self.logs),
             "imitation_warmup_steps": self.config.imitation_warmup_steps,
         }
         (output_dir / "training_summary.json").write_text(

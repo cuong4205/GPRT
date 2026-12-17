@@ -18,6 +18,9 @@ python -m venv .venv
 Bộ CSV xe tải–drone đi kèm repo. Huấn luyện và kiểm thử theo bốn fold ở quy mô 100 khách. Bộ 200 và
 400 khách dùng để đánh giá chuyển giao với biểu thức đã chọn trên validation.
 
+Chọn preset theo tên, ví dụ `--config gp_best_pilot`. Các preset thí nghiệm khai báo phần ghi đè
+trên cấu hình cơ sở. [Danh mục preset](configs/drone_experiments.json)
+
 ## Tài liệu
 
 - [Huấn luyện, kiểm thử và tiếp tục từ checkpoint](docs/RUN_GPRT_VRPTW.md)
@@ -25,4 +28,5 @@ Bộ CSV xe tải–drone đi kèm repo. Huấn luyện và kiểm thử theo b�
 - [GP, Transformer và cấu hình huấn luyện](docs/MODEL.md)
 
 Mã huấn luyện nằm trong `gprt_vrptw/`, mô phỏng nằm trong `dvrpsim_drone/` và CLI là
-`run_dvrpsim_drone.py`. Kết quả chạy cục bộ nằm trong `outputs/`.
+`run_dvrpsim_drone.py`. Các script đối chứng RL nằm trong `scripts/` và dùng chung đặc tả
+benchmark với CLI. Kết quả chạy cục bộ nằm trong `outputs/`.

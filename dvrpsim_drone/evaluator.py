@@ -25,12 +25,14 @@ class DynamicFitness(NamedTuple):
 
 
 class DynamicEvaluator:
-    def __init__(self, settings, dispatch, complexity_penalty):
+    def __init__(self, settings, dispatch, complexity_penalty, *, memo=None):
         self.settings = settings
         self.dispatch = dispatch
         self.complexity_penalty = complexity_penalty
         self.stats = EvaluationStats()
         self.cache = {}
+        self.memo = memo
+        self.reused = 0
         self.schedule_caches = {}
         self.runtime_info = {
             "selected": SIMULATOR_VERSION,
@@ -51,13 +53,18 @@ class DynamicEvaluator:
         if key in self.cache:
             self.stats.cache_hits += 1
             return self.cache[key]
-        started = time.perf_counter()
-        schedules = self.schedule_caches.get(instance.sha256)
-        if schedules is None:
-            schedules = lru_cache(maxsize=4096)(partial(schedule, instance, self.settings))
-            self.schedule_caches[instance.sha256] = schedules
-        episode = run_episode(instance, self.settings, self.dispatch, tree, schedule_plan=schedules)
-        self.stats.evaluator_seconds += time.perf_counter() - started
+        if self.memo is not None and key in self.memo:
+            # Keep the run's logical budget identical to a cold evaluation.
+            episode = self.memo[key]
+            self.reused += 1
+        else:
+            started = time.perf_counter()
+            schedules = self.schedule_caches.get(instance.sha256)
+            if schedules is None:
+                schedules = lru_cache(maxsize=4096)(partial(schedule, instance, self.settings))
+                self.schedule_caches[instance.sha256] = schedules
+            episode = run_episode(instance, self.settings, self.dispatch, tree, schedule_plan=schedules)
+            self.stats.evaluator_seconds += time.perf_counter() - started
         self.cache[key] = episode
         self.stats.unique_evaluations += 1
         self.stats.instance_evaluations += 1

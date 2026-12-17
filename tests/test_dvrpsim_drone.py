@@ -52,6 +52,26 @@ def test_earlier_gap_recovers_order_when_the_last_gap_is_infeasible(tmp_path):
     assert revised.delivered == 2
 
 
+def test_trip_refinement_saves_km_and_preserves_depot_availability(tmp_path):
+    data = instance(tmp_path, "9,0,0.25,0,80,5,0,0\n1,0,0.25,0,81,5,1,0\n"
+                    "8,0,0.25,0,82,5,0,0\n2,0,0.25,22,95,5,0,22\n", fleet=1)
+    dispatch = DispatchConfig(hold_minutes=0, gaps=5)
+    base = run_episode(data, SETTINGS, dispatch, "is_drone", capture_events=True)
+    revised = run_episode(
+        data, SETTINGS, dispatch, "is_drone", capture_events=True, refinement_passes=2
+    )
+    assert revised.refined_trips > 0
+    assert revised.refinement_wait_minutes > 0
+    assert revised.truck_km + 0.25 * revised.drone_km < base.truck_km + 0.25 * base.drone_km
+    assert revised.delivered == base.delivered == 4
+    assert {e[3] for e in revised.events if e[1] == "deliver"} == {
+        e[3] for e in base.events if e[1] == "deliver"
+    }
+    assert [e for e in revised.events if e[1] in {"return", "assignment"}] == [
+        e for e in base.events if e[1] in {"return", "assignment"}
+    ]
+
+
 def test_drone_timeline_and_reloaded_policy_match_training(tmp_path):
     data = instance(tmp_path, "4,0,1,0,40,5,1,0\n", fleet=1)
     dispatch = DispatchConfig()
@@ -67,6 +87,28 @@ def test_drone_timeline_and_reloaded_policy_match_training(tmp_path):
     assert (9.0, "deliver", 0, 1, "drone") in trace.events
     assert (12.0, "recover", 0, 1) in trace.events
     assert (12.0, "return", 0) in trace.events
+
+
+def test_shared_episode_memo_preserves_per_run_budget(tmp_path, monkeypatch):
+    data = instance(tmp_path, "4,0,1,0,40,5,1,0\n", fleet=1)
+    dispatch = DispatchConfig()
+    cold = DynamicEvaluator(SETTINGS, dispatch, 0.0)
+    episode = cold.solution("extra_cost", data)
+    warm = DynamicEvaluator(SETTINGS, dispatch, 0.0, memo=cold.cache)
+
+    def unexpected_simulation(*args, **kwargs):
+        raise AssertionError("The matching episode should be reused")
+
+    monkeypatch.setattr("dvrpsim_drone.evaluator.run_episode", unexpected_simulation)
+    assert warm.solution("extra_cost", data, phase="validation") is episode
+    assert warm.solution("extra_cost", data) is episode
+    assert warm.reused == 1
+    assert warm.stats.unique_evaluations == warm.stats.instance_evaluations == 1
+    assert warm.stats.validation_instance_requests == warm.stats.validation_instance_evaluations == 1
+    assert warm.stats.train_instance_requests == 1
+    assert warm.stats.train_instance_evaluations == 0
+    assert warm.stats.cache_hits == 1
+    assert warm.stats.evaluator_seconds == 0.0
 
 
 def test_waiting_at_depot_keeps_vehicle_available_for_new_urgent_order(tmp_path):

@@ -1,0 +1,53 @@
+{
+  "parent": {
+    "extends": "additive",
+    "gp_generations": 2,
+    "guided_samples": 6,
+    "elite_fraction": 0.0625,
+    "advantage_mode": "parent_delta",
+    "gain_weighted_elites": true,
+    "reuse_screened_elites": true
+  },
+  "parent_pilot": {
+    "extends": "parent",
+    "population_size": 12,
+    "cycles": 10,
+    "elite_fraction": 0.1
+  },
+  "selector_pilot": {
+    "extends": "parent_pilot",
+    "reserve_initial_validation": true
+  },
+  "online_pilot": {
+    "extends": "selector_pilot",
+    "online_edit_lr": 0.12
+  },
+  "online_no_rl_pilot": {
+    "extends": "online_pilot",
+    "use_reinforce": false
+  },
+  "location_pilot": {
+    "extends": "online_pilot",
+    "learn_edit_sites": true
+  },
+  "location_no_rl_pilot": {
+    "extends": "location_pilot",
+    "use_reinforce": false
+  },
+  "gp_best_pilot": {
+    "extends": "location_pilot",
+    "edit_reward": "gp_best"
+  },
+  "gp_best_no_rl_pilot": {
+    "extends": "gp_best_pilot",
+    "use_reinforce": false
+  },
+  "rl_margin": {
+    "extends": "location_pilot",
+    "cycles": 12,
+    "validation_interval": 12,
+    "validation_candidates": 24,
+    "online_edit_lr": 0.05,
+    "edit_reward": "gp_margin"
+  }
+}

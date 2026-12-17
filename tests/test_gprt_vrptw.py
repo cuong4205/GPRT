@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
+import math
 import random
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 from pathlib import Path
 
@@ -14,23 +17,32 @@ from dvrpsim_drone.evaluator import DynamicEvaluator, DynamicFitness as Fitness
 from dvrpsim_drone.simulator import DispatchConfig
 from gprt_vrptw.config import GPRTConfig
 from gprt_vrptw.evaluator import compile_tree
-from gprt_vrptw.gp import crossover, mutate, valid
+from gprt_vrptw.gp import crossover, mutate, run_gp_baseline, valid
 from gprt_vrptw.grammar import (
     ARITY,
     DRONE_FEATURES,
     Grammar,
     prefix_to_tree,
     safe_evaluate,
+    subtree_at,
     tree_depth,
     tree_to_prefix,
+    tree_to_string,
 )
 from gprt_vrptw.selection import (
     quota_candidates,
     record_observation,
     screen_archive,
     select_archive_seeds,
+    validation_candidates,
 )
-from gprt_vrptw.trainer import GPRTTrainer, normalized_advantages, seed_everything
+from gprt_vrptw.improvement import (
+    EditSite, customer_total, edit_contexts, edit_features, edit_log, gp_best_reward, gp_margin_reward,
+    improvement, site_options,
+)
+from gprt_vrptw.trainer import (
+    GPRTTrainer, normalized_advantages, seed_everything, weighted_elite_nll,
+)
 from gprt_vrptw.transformer import CausalTransformer
 from gprt_vrptw.instances import Customer
 
@@ -243,6 +255,458 @@ class TransformerTests(unittest.TestCase):
         self.assertIsNone(trainer._guided_prefixes(1))
 
 
+class ParentEditTests(unittest.TestCase):
+    def setUp(self):
+        self.config = tiny_config()
+        self.config.gp_generations = 2
+        self.config.guided_mode = "additive_feature"
+        self.config.guided_samples = self.config.transformer_samples
+        self.config.advantage_mode = "parent_delta"
+        self.config.reuse_screened_elites = True
+        self.config.gain_weighted_elites = True
+        self.config.elite_fraction = 0.5
+        self.config.elite_screening_candidates = 4
+        self.config.archive_seed_count = 1
+        self.ref = Fitness(0, 0.10, 20, 10, 0.001)
+
+    def test_reward_sign_is_anchored_to_parent(self):
+        ref = self.ref
+        self.assertEqual(improvement(ref._replace(mean_unserved_fraction=0.09,
+                                                mean_normalized_distance=999), ref, 400), 2)
+        self.assertEqual(improvement(ref._replace(mean_unserved_fraction=0.11,
+                                                mean_normalized_distance=0), ref, 400), -2)
+        self.assertAlmostEqual(improvement(ref._replace(mean_normalized_distance=19), ref, 400),
+                               0.25 * math.tanh(1))
+        self.assertLess(improvement(ref._replace(mean_normalized_distance=21), ref, 400), 0)
+        self.assertEqual(improvement(ref._replace(complexity=0), ref, 400), 0)
+        self.assertEqual(customer_total([tiny_instance()]), 3)
+        with self.assertRaisesRegex(ValueError, "common positive"):
+            customer_total([])
+
+    def test_gp_best_reward_prioritizes_deliveries_over_distance(self):
+        parent = self.ref  # 40 missed orders on the batch
+        best = parent._replace(mean_unserved_fraction=36/400)
+        for missed, distance, expected in [
+            (35, 999, 1.0),  # one more delivery than the GP best
+            (36, 0, 0.2),    # beats GP on distance only, improves parent on service
+            (39, 999, 0.2),
+            (40, 19, 0.025 * math.tanh(1)),
+            (40, 21, -0.025 * math.tanh(1)),
+            (40, 20, 0.0),
+            (41, 0, -0.5),
+        ]:
+            with self.subTest(missed=missed, distance=distance):
+                child = parent._replace(mean_unserved_fraction=missed/400, mean_normalized_distance=distance)
+                self.assertAlmostEqual(gp_best_reward(child, parent, best, 400), expected)
+        # A win over the strongest parent by distance alone is still a small reward.
+        shorter = best._replace(mean_normalized_distance=0)
+        self.assertAlmostEqual(gp_best_reward(shorter, best, best, 400), 0.1 * improvement(shorter, best, 400))
+
+    def test_gp_margin_uses_a_bounded_service_margin_and_distance_only_on_ties(self):
+        best = self.ref
+        more = best._replace(mean_unserved_fraction=39 / 400, mean_normalized_distance=999)
+        less = best._replace(mean_unserved_fraction=44 / 400, mean_normalized_distance=0)
+        shorter = best._replace(mean_normalized_distance=19)
+        self.assertAlmostEqual(gp_margin_reward(more, best, 400, 4), math.tanh(0.25))
+        self.assertAlmostEqual(gp_margin_reward(less, best, 400, 4), -math.tanh(1))
+        self.assertAlmostEqual(gp_margin_reward(shorter, best, 400, 4), 0.10 * math.tanh(1))
+        self.assertEqual(gp_margin_reward(best, best, 400, 4), 0)
+
+    def test_reject_unpaired_samples_and_impossible_depth(self):
+        self.config.guided_samples = 1
+        with self.assertRaisesRegex(ValueError, "every sample"):
+            self.config.validate()
+        self.config.guided_samples = self.config.transformer_samples
+        self.config.max_depth = 0
+        with self.assertRaisesRegex(ValueError, "space"):
+            self.config.validate()
+
+    def test_only_the_edit_contributes_to_the_policy_gradient(self):
+        grammar = Grammar(self.config.max_tokens, self.config.max_depth)
+        full = ("sub", ("mul", "slack", 2.0), "extra_cost")
+        ranked = [(self.ref, full), (self.ref, "slack")]
+        self.assertEqual(edit_contexts(ranked, grammar, 2), [("add", "slack"), ("sub", "slack")])
+        model = CausalTransformer(grammar, self.config).eval()
+        prefix = tuple(grammar.token_to_id[t] for t in ("sub", "slack"))
+        features = edit_features(grammar, "sub", "slack")
+        self.assertFalse(set(features).intersection({"slack", "demand", "order_age", "current_time"}))
+        sample = model.generate(1, prefixes=[prefix])[0]
+        self.assertEqual(sample.tree[:2], ("sub", "slack"))
+        logits = model(torch.tensor([[grammar.bos_id, *prefix]]))[0, -1]
+        allowed = [grammar.token_to_id[name] for name in features]
+        expected = logits[allowed].log_softmax(0)[features.index(sample.tree[2])]
+        torch.testing.assert_close(sample.log_probability, expected)
+        self.assertTrue(sample.log_probability.requires_grad)
+
+    def test_elite_nll_uses_screen_gain_and_normalizes_tree_length(self):
+        trees = ["slack", ("add", "extra_cost", "service_wait")]
+        screened = [(self.ref._replace(mean_unserved_fraction=0.09), trees[0]),
+                    (self.ref, trees[1]), (self.ref, "service_delay")]
+        log_probs = torch.tensor([-2.0, -6.0], requires_grad=True)
+        loss, weights = weighted_elite_nll(log_probs, trees, screened, 400)
+        self.assertEqual(weights, [0.75, 0.25])
+        self.assertEqual(float(loss.detach()), 2)
+        loss.backward()
+        torch.testing.assert_close(log_probs.grad, torch.tensor([-0.75, -0.25 / 3]))
+
+    def test_site_policy_scores_parent_node_and_feature_but_copies_the_suffix(self):
+        self.config.online_edit_lr = 0.12
+        self.config.learn_edit_sites = True
+        self.config.temperature = 0.8
+        g = Grammar(self.config.max_tokens, self.config.max_depth)
+        net = CausalTransformer(g, self.config).eval()
+        parent = ("mul", "slack", "extra_cost")
+        contexts = [("add", "service_wait"), ("sub", parent)]
+        tokens = [g.encode_expression(t, False) for _, t in contexts]
+        # Select the second parent and its first child, not the root or last leaf.
+        actions = [torch.tensor(i) for i in (1, 1, 0)]
+        with patch.object(torch.distributions.Categorical, "sample", side_effect=actions):
+            sample = net.sample_edit("sub", contexts)
+        self.assertEqual(sample.site, EditSite(parent, 2, (1,)))
+        features = edit_features(g, "sub", "slack")
+        self.assertNotIn("slack", features)
+        self.assertEqual(sample.tree, ("mul", ("sub", "slack", features[0]), "extra_cost"))
+        self.assertEqual(g.decode_expression(sample.token_ids), sample.tree)
+        scores = net.edit_scores("sub", tokens) / self.config.temperature
+        p = torch.stack([scores[0, 0], scores[1, 2]]).log_softmax(0)[1]
+        q = scores[1, :3].log_softmax(0)[1]
+        prefix = [g.bos_id] + [g.token_to_id[k] for k in ("mul", "sub", "slack")]
+        logits = net(torch.tensor([prefix]))[0, -1, [g.token_to_id[x] for x in features]]
+        r = (logits / self.config.temperature).log_softmax(0)[0]
+        torch.testing.assert_close(sample.log_probability, p + q + r)
+        # The feature distribution cannot contribute to the operator output row.
+        weight = net.output.weight
+        expected = torch.autograd.grad(p + q, weight)[0]
+        actual = torch.autograd.grad(sample.log_probability, weight)[0]
+        op = g.token_to_id["sub"]
+        self.assertGreater(expected[op].norm().item(), 0)
+        torch.testing.assert_close(actual[op], expected[op])
+
+    def test_site_reward_uses_the_selected_parent_and_rejects_changed_siblings(self):
+        parent = ("mul", "slack", "extra_cost")
+        site = EditSite(parent, 2, (1,))
+        child = site.apply("add", "is_drone")
+        scores = {"service_wait": self.ref._replace(mean_unserved_fraction=0),
+                  tree_to_string(parent): self.ref._replace(mean_unserved_fraction=2/3)}
+        def log(tree):
+            return edit_log([("add", "service_wait")], [tree],
+                            [self.ref._replace(mean_unserved_fraction=1/3)], scores,
+                            [tiny_instance()], [site])[0]
+        row = log(child)
+        self.assertEqual((row["gain"], row["parent_rank"], row["path"]), (1.0, 2, [1]))
+        self.assertFalse(row["beats_gp_best"])
+        with self.assertRaisesRegex(ValueError, "preserve"):
+            log(("mul", child[1], "extra_duration"))
+
+    def test_all_edit_sites_fit_the_grammar_and_singleton_choices_are_finite(self):
+        self.config.online_edit_lr = 0.12
+        self.config.learn_edit_sites = True
+        g = Grammar(7, 2)
+        parent = ("if_else", "slack", 0.0, "service_wait")
+        contexts = edit_contexts([(self.ref, parent)], g, 6)
+        opts = site_options(contexts, g, "sub")
+        self.assertEqual(list(opts[parent].values()), [(), (1,), (2,), (3,)])
+        for path in opts[parent].values():
+            for x in edit_features(g, "sub", subtree_at(parent, path)):
+                self.assertTrue(valid(EditSite(parent, 1, path).apply("sub", x), g))
+        net = CausalTransformer(g, self.config).eval()
+        sample = net.sample_edit("sub", [("sub", "slack")] * 6)
+        self.assertEqual(sample.site, EditSite("slack", 1, ()))
+        self.assertTrue(torch.isfinite(sample.log_probability))
+        self.assertTrue(torch.isfinite(sample.entropy))
+
+    def test_uniform_and_learned_editors_share_budget_and_first_parents(self):
+        train, val = [tiny_instance("train", "train")], [tiny_instance("val", "val")]
+        initial = ("extra_cost",)
+        gp_eval, neural_eval = tiny_evaluator(), tiny_evaluator()
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            run_gp_baseline(train, val, self.config, 62, evaluator=gp_eval,
+                            initial_trees=initial, progress=True)
+        gp_edits = json.loads(stream.getvalue().splitlines()[0])["edits"]
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()):
+            result = GPRTTrainer(self.config, evaluator=neural_eval, initial_trees=initial).train(
+                train, val, seed=62, output_dir=Path(temp), split_manifest={"train": "train", "val": "validation"}
+            )
+        first = result.logs[0]
+        for actual, expected in zip(first["edits"], gp_edits, strict=True):
+            for key in ("operator", "parent", "parent_fitness"):
+                self.assertEqual(actual[key], expected[key])
+        for row in result.logs:
+            self.assertEqual(len(row["gp_generation_best"]), 2)
+            self.assertEqual(len(row["elite_trees"]), 2)
+            self.assertEqual(len(row["screened_elites"]), 4)
+            self.assertEqual(row["baseline_for_loss"], 0)
+            self.assertAlmostEqual(row["reward_mean"], row["advantage_mean"])
+            self.assertEqual(row["train_instance_requests"], 3 * 4 + 2)
+        for field in ("train_instance_requests", "validation_instance_requests", "screening_instance_requests"):
+            self.assertEqual(getattr(gp_eval.stats, field), getattr(neural_eval.stats, field))
+
+    def test_edit_presets_match_the_original_search_requests(self):
+        for name in ("parent", "parent_pilot"):
+            config = GPRTConfig.load(name)
+            self.assertEqual(math.ceil(config.elite_fraction * config.population_size), 2)
+            self.assertEqual(config.elite_screening_candidates, 4)
+            self.assertEqual(config.guided_samples, 6)
+            self.assertEqual(config.gp_generations, 2)
+            self.assertEqual(config.advantage_mode, "parent_delta")
+        original = tiny_config()
+        old_eval, new_eval = tiny_evaluator(), tiny_evaluator()
+        for config, evaluator in ((original, old_eval), (self.config, new_eval)):
+            run_gp_baseline([tiny_instance()], [tiny_instance("val", "val")], config, 1,
+                            evaluator=evaluator, initial_trees=("slack",))
+        self.assertEqual(old_eval.stats.train_instance_requests, new_eval.stats.train_instance_requests)
+
+    def test_resuming_edits_preserves_parents_samples_and_weights(self):
+        self.check_edit_resume()
+
+    def test_online_resume_also_preserves_previous_validation_slots(self):
+        self.config.online_edit_lr = 0.12
+        self.config.reserve_initial_validation = True
+        self.config.validation_interval = 1
+        self.check_edit_resume()
+
+    def test_site_choices_and_model_resume_exactly(self):
+        self.config.learn_edit_sites = True
+        self.config.online_edit_lr = 0.12
+        self.check_edit_resume()
+
+    def test_gp_best_reward_resumes_exactly(self):
+        self.config.learn_edit_sites = True
+        self.config.online_edit_lr = 0.12
+        self.config.edit_reward = "gp_best"
+        self.check_edit_resume()
+
+    def test_gp_margin_reward_resumes_exactly(self):
+        self.config.learn_edit_sites = True
+        self.config.online_edit_lr = 0.05
+        self.config.edit_reward = "gp_margin"
+        self.check_edit_resume()
+
+    def test_legacy_checkpoint_can_only_resume_with_parent_reward(self):
+        self.config.online_edit_lr = 0.12
+        original = GPRTTrainer(self.config, evaluator=tiny_evaluator())
+        state = original._state(62, {})
+        del state["config"]["edit_reward"]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "legacy.pt"
+            torch.save(state, path)
+            self.assertEqual(original.load_checkpoint(path), 62)
+            self.config.edit_reward = "gp_best"
+            with self.assertRaisesRegex(ValueError, "config differs"):
+                GPRTTrainer(self.config, evaluator=tiny_evaluator()).load_checkpoint(path)
+
+    def test_gp_best_uses_all_gp_scores_before_the_first_edit(self):
+        self.config.learn_edit_sites = True
+        self.config.online_edit_lr = 0.12
+        self.config.edit_reward = "gp_best"
+        contexts = [("add", "slack"), ("sub", "slack"), ("add", "slack")]
+        # The GP best is outside the shortlist. The first child must not replace it as the reference.
+        best = self.ref._replace(mean_unserved_fraction=1/3)
+        scores = {"slack": self.ref._replace(mean_unserved_fraction=2/3), "extra_cost": best}
+        perfect = self.ref._replace(mean_unserved_fraction=0)
+        batch = [tiny_instance()]
+        for enabled in (False, True):
+            self.config.use_reinforce = enabled
+            trainer = GPRTTrainer(self.config, evaluator=tiny_evaluator())
+            with patch.object(trainer.evaluator, "fitness", side_effect=[perfect, best, perfect]) as evaluate:
+                samples, fitness, updates, _ = trainer._online_edits(contexts, scores, batch)
+            self.assertEqual(evaluate.call_count, 3)
+            rows = edit_log(contexts, [s.tree for s in samples], fitness, scores, batch,
+                            [s.site for s in samples], reward_mode=self.config.edit_reward)
+            self.assertEqual([r["reward"] for r in rows], [1.0, 0.2, 1.0])
+            self.assertEqual([w for w, _ in updates], [r["reward"] * enabled for r in rows])
+            self.assertEqual([r["gain"] for r in rows], [math.sqrt(2), 1.0, math.sqrt(2)])
+
+    def test_site_editor_turns_off_only_the_reward_updates(self):
+        self.config.learn_edit_sites = True
+        self.config.online_edit_lr = 0.12
+        parent = ("mul", "slack", "extra_cost")
+        contexts = [("add", "service_wait"), ("sub", parent)]
+        # Force the same parent and inner node for both signs. The assigned
+        # first parent would instead make the first gain negative.
+        scores = {"service_wait": self.ref._replace(mean_unserved_fraction=0),
+                  tree_to_string(parent): self.ref._replace(mean_unserved_fraction=2/3)}
+        outcomes = []
+        for enabled in (False, True):
+            seed_everything(71)
+            self.config.use_reinforce = enabled
+            trainer = GPRTTrainer(self.config, evaluator=tiny_evaluator())
+            before = trainer.model.output.weight.detach().clone()
+            actions = [torch.tensor(i) for i in (1, 1, 0, 1, 1, 0)]
+            with patch.object(torch.distributions.Categorical, "sample", side_effect=actions), \
+                    patch.object(trainer.evaluator, "fitness", side_effect=[
+                        self.ref._replace(mean_unserved_fraction=1/3), scores[tree_to_string(parent)]
+                    ]) as evaluate:
+                samples, _, updates, _ = trainer._online_edits(contexts, scores, [tiny_instance()])
+            outcomes.append([s.tree for s in samples])
+            self.assertEqual(evaluate.call_count, 2)
+            self.assertEqual([w for w, _ in updates], [float(enabled), 0.0])
+            op = trainer.grammar.token_to_id["add"]
+            self.assertEqual(torch.equal(before[op], trainer.model.output.weight[op]), not enabled)
+        self.assertEqual(outcomes[0], outcomes[1])
+
+    def test_uniform_site_editor_uses_the_same_budget(self):
+        self.config.learn_edit_sites = True
+        self.config.online_edit_lr = 0.12
+        evaluator = tiny_evaluator()
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            run_gp_baseline([tiny_instance()], [tiny_instance("val", "val")], self.config, 62,
+                            evaluator=evaluator, initial_trees=("extra_cost",), progress=True)
+        self.assertEqual(evaluator.stats.train_instance_requests, self.config.cycles * (3 * 4 + 2))
+        for line in stream.getvalue().splitlines():
+            edits = json.loads(line)["edits"]
+            self.assertEqual([e["operator"] for e in edits], ["add", "sub"])
+            self.assertTrue(all(e["parent_rank"] == 1 and isinstance(e["path"], list) for e in edits))
+
+    def check_edit_resume(self):
+        def trainer():
+            return GPRTTrainer(self.config, evaluator=tiny_evaluator(), initial_trees=("extra_cost",))
+
+        def run(model, path, resume=None):
+            return model.train(
+                [tiny_instance()], [tiny_instance("val", "val")], seed=71, output_dir=path,
+                split_manifest={"tiny": "train", "val": "validation"}, resume=resume,
+            )
+
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()):
+            root = Path(temp)
+            full, resumed = trainer(), trainer()
+            save = full.save_checkpoint
+
+            def retain_first_checkpoint(path, seed, manifest):
+                save(path, seed, manifest)
+                if full.completed_cycles == 1:
+                    save(root / "cycle_1.pt", seed, manifest)
+
+            with patch.object(full, "save_checkpoint", side_effect=retain_first_checkpoint):
+                a = run(full, root / "full")
+            b = run(resumed, root / "restored", root / "cycle_1.pt")
+            self.assertEqual(full.validated, resumed.validated)
+            if self.config.reserve_initial_validation:
+                first = set(a.logs[0]["validated_now"])
+                self.assertIn("extra_cost", first)
+                self.assertTrue(first.isdisjoint(b.logs[1]["validated_now"]))
+                self.assertEqual(len(resumed.validated), sum(len(r["validated_now"]) for r in a.logs))
+            for key in ("edits", "elite_weights", "elite_trees", "loss", "train_instance_requests"):
+                self.assertEqual(a.logs[-1][key], b.logs[-1][key])
+            for key, tensor in full.model.state_dict().items():
+                self.assertTrue(torch.equal(tensor, resumed.model.state_dict()[key]), key)
+
+    def test_single_action_improves_or_declines_and_cannot_learn_with_rl_off(self):
+        self.config.online_edit_lr = 0.12
+        parent = "extra_cost"
+        for enabled, missed, weight in [(True, 0.0, 1.0), (True, 1.0, -0.5),
+                                        (True, 1/3, 0.0), (False, 0.0, 0.0)]:
+            with self.subTest(enabled=enabled, missed=missed):
+                seed_everything(62)
+                self.config.use_reinforce = enabled
+                ref = self.ref._replace(mean_unserved_fraction=1/3)
+                trainer = GPRTTrainer(self.config, evaluator=tiny_evaluator())
+                grammar = trainer.grammar
+                prefix = tuple(grammar.token_to_id[t] for t in ("add", parent))
+                ids = torch.tensor([[grammar.bos_id, *prefix]])
+                features = edit_features(grammar, "add", parent)
+                allowed = [grammar.token_to_id[name] for name in features]
+                teacher = trainer.model
+                teacher.eval()
+                with torch.no_grad():
+                    before = teacher(ids)[0, -1, allowed].log_softmax(0)
+                with patch.object(trainer.evaluator, "fitness",
+                                  return_value=ref._replace(mean_unserved_fraction=missed)) as score:
+                    samples, _, updates, _ = trainer._online_edits(
+                        [("add", parent)], {parent: ref}, [tiny_instance()]
+                    )
+                score.assert_called_once()
+                self.assertTrue(teacher.training)
+                self.assertEqual(updates[0][0], weight)
+                self.assertFalse(samples[0].log_probability.requires_grad)
+                teacher.eval()
+                with torch.no_grad():
+                    after = teacher(ids)[0, -1, allowed].log_softmax(0)
+                index = features.index(samples[0].tree[2])
+                if weight:
+                    self.assertGreater(float((after[index] - before[index]) * weight), 0)
+                else:
+                    self.assertTrue(torch.equal(before, after))
+
+    def test_fixed_validation_budget_reserves_initial_rules_and_prioritizes_unseen(self):
+        archive = {}
+        evaluator = tiny_evaluator()
+        screen = [tiny_instance()]
+        seeds = ("extra_cost", "slack")
+        for tree in ("order_age", "extra_duration", "service_wait", "is_drone"):
+            record_observation(archive, tree, self.ref, 1, screen)
+        first = validation_candidates(archive, evaluator, screen, 3, seeds, set())
+        self.assertEqual(first[:2], list(seeds))
+        self.assertEqual(len(first), 3)
+        second = validation_candidates(archive, evaluator, screen, 3, seeds, set(first))
+        self.assertTrue(set(first).isdisjoint(second))
+        self.assertEqual(len(second), 2)
+        self.assertEqual(evaluator.stats.validation_instance_requests, 0)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            validation_candidates(archive, evaluator, screen, 1, seeds, set())
+
+    def test_online_presets_differ_only_in_reinforce(self):
+        configs = []
+        for name in ("online_pilot", "online_no_rl_pilot"):
+            cfg = GPRTConfig.load(name)
+            self.assertTrue(cfg.reserve_initial_validation)
+            self.assertGreater(cfg.online_edit_lr, 0)
+            configs.append(cfg.to_dict())
+        self.assertTrue(configs[0].pop("use_reinforce"))
+        self.assertFalse(configs[1].pop("use_reinforce"))
+        self.assertEqual(*configs)
+
+    def test_selector_keeps_the_original_edit_learning_configuration(self):
+        original = GPRTConfig.load("parent_pilot").to_dict()
+        selector = GPRTConfig.load("selector_pilot").to_dict()
+        self.assertEqual(selector, {**original, "reserve_initial_validation": True})
+
+    def test_site_presets_keep_the_prior_budget_and_architecture(self):
+        original = GPRTConfig.load("online_pilot").to_dict()
+        for suffix, rl in [("", True), ("_no_rl", False)]:
+            cfg = GPRTConfig.load(f"location{suffix}_pilot")
+            self.assertEqual(cfg.to_dict(), {**original, "learn_edit_sites": True, "use_reinforce": rl})
+            net = CausalTransformer(Grammar(cfg.max_tokens, cfg.max_depth), cfg)
+            self.assertEqual(sum(p.numel() for p in net.parameters()), 11685)
+        self.config.learn_edit_sites = True
+        with self.assertRaisesRegex(ValueError, "online"):
+            self.config.validate()
+
+    def test_gp_best_presets_only_change_reward_and_reinforce(self):
+        for suffix in ("", "_no_rl"):
+            old = GPRTConfig.load(f"location{suffix}_pilot").to_dict()
+            new = GPRTConfig.load(f"gp_best{suffix}_pilot").to_dict()
+            self.assertEqual(new, {**old, "edit_reward": "gp_best"})
+        self.config.edit_reward = "gp_best"
+        with self.assertRaisesRegex(ValueError, "online"):
+            self.config.validate()
+        self.config.edit_reward = "unknown"
+        with self.assertRaisesRegex(ValueError, "edit_reward"):
+            self.config.validate()
+
+    def test_named_preset_accepts_its_former_path_and_custom_json(self):
+        folder = Path(__file__).resolve().parents[1] / "configs"
+        self.assertEqual(GPRTConfig.load(folder / "dvrpsim_drone_gp_best_no_rl_pilot.json"),
+                         GPRTConfig.load("gp_best_no_rl_pilot"))
+        with tempfile.TemporaryDirectory() as temp:
+            custom = Path(temp) / "custom.json"
+            custom.write_text('{"cycles": 5}', encoding="utf-8-sig")
+            self.assertEqual(GPRTConfig.load(custom), GPRTConfig(cycles=5))
+
+    def test_online_rate_requires_paired_edits_and_finite_steps(self):
+        for value in (-0.1, float("inf"), float("nan")):
+            self.config.online_edit_lr = value
+            with self.assertRaisesRegex(ValueError, "finite"):
+                self.config.validate()
+        self.config.online_edit_lr = 0.12
+        self.config.advantage_mode = "batch_standardize"
+        with self.assertRaisesRegex(ValueError, "parent_delta"):
+            self.config.validate()
+
+
 class ProtocolTests(unittest.TestCase):
 
 
@@ -300,28 +764,32 @@ class ProtocolTests(unittest.TestCase):
     def test_archive_seeding_replaces_random_seed_and_is_reevaluated(self) -> None:
         train = [tiny_instance("a", "a"), tiny_instance("b", "b")]
         validation = [tiny_instance("val", "val")]
-        config = tiny_config(cycles=2)
-        config.validation_interval = 1
-        config.archive_seed_count = 1
-        with tempfile.TemporaryDirectory() as temp:
-            trainer = GPRTTrainer(config, evaluator=tiny_evaluator())
-            trainer.train(
-                train,
-                validation,
-                seed=17,
-                output_dir=Path(temp),
-                split_manifest={"a": "train", "b": "train", "val": "validation"},
-            )
-            second = trainer.logs[1]
-            self.assertEqual(second["archive_seed_count"], 1)
-            self.assertEqual(second["initial_seed_count"], config.population_size)
-            self.assertEqual(
-                second["neural_seed_count"]
-                + second["archive_seed_count"]
-                + second["random_seed_count"],
-                config.population_size,
-            )
-            self.assertEqual(len(second["archive_seed_fitness"]), 1)
+        for reuse in (False, True):
+            with self.subTest(reuse_screened_elites=reuse), tempfile.TemporaryDirectory() as temp:
+                config = tiny_config(cycles=2)
+                config.reuse_screened_elites = reuse
+                config.validation_interval = 2 if reuse else 1
+                config.archive_seed_count = 1
+                trainer = GPRTTrainer(config, evaluator=tiny_evaluator())
+                trainer.train(
+                    train,
+                    validation,
+                    seed=17,
+                    output_dir=Path(temp),
+                    split_manifest={"a": "train", "b": "train", "val": "validation"},
+                )
+                if reuse:
+                    self.assertIsNone(trainer.logs[0]["validation_fitness"])
+                second = trainer.logs[1]
+                self.assertEqual(second["archive_seed_count"], 1)
+                self.assertEqual(second["initial_seed_count"], config.population_size)
+                self.assertEqual(
+                    second["neural_seed_count"]
+                    + second["archive_seed_count"]
+                    + second["random_seed_count"],
+                    config.population_size,
+                )
+                self.assertEqual(len(second["archive_seed_fitness"]), 1)
 
 
     def test_checkpoint_resume_is_exact(self) -> None:

@@ -28,10 +28,12 @@ CSV quy định giờ công bố và hạn giao. Đơn hết hạn mà chưa đ�
 ## Điều phối theo sự kiện
 
 1. Mỗi CSV tạo một episode. DVRPSim quản lý đồng hồ và vòng đời đơn. Callback release thêm đơn vào tập chờ. Điều phối được yêu cầu khi có release, chuông hẹn xuất phát hoặc xe về depot. Ở cùng một mốc giờ, release và xe về được xử lý trước chuông hẹn và điều phối.
-2. Bộ điều phối dựng lại các kế hoạch tạm của xe rảnh. Duyệt các đơn đã xuất hiện theo `(close, customer_id)` và thử chèn đơn bằng xe hoặc bằng sortie nếu đủ điều kiện. Mặc định thử ba vị trí cuối mỗi tuyến. `--retry-earlier-gaps` mở rộng sang các vị trí sớm hơn khi vòng đầu không tìm được phương án khả thi.
+2. Bộ điều phối dựng lại các kế hoạch tạm của xe rảnh. Duyệt các đơn đã xuất hiện theo `(close, customer_id)` và thử chèn đơn bằng xe hoặc bằng sortie nếu đủ điều kiện. `--insertion-gaps` đặt số vị trí thử từ cuối mỗi tuyến trong vòng đầu, mặc định là ba. `--retry-earlier-gaps` mở rộng sang các vị trí sớm hơn khi vòng đầu không tìm được phương án khả thi.
 3. Với từng ứng viên, tính lại cả lịch từ thời điểm hiện tại. Loại nếu vượt tải, có đơn chưa release, vượt `close`, về depot trễ hoặc vượt endurance. Nếu có sortie, điểm gặp lại là thời điểm muộn hơn giữa xe và drone cộng thời gian thu hồi. Trong các ứng viên khả thi, lấy `(heuristic score, vehicle ID, insertion index)` nhỏ nhất. Vì thứ tự duyệt đơn theo hạn đã cố định, heuristic quyết định xe, phương thức giao và vị trí chèn.
 4. Kế hoạch có thể chờ ở depot để gom đơn. Mặc định thời gian giữ là 5 phút kể từ kế hoạch đầu của xe và có thể chờ thêm nếu các dịch vụ ở chặng đầu chưa sẵn sàng. Nếu lịch xuất phát muộn mất khả thi, xe có thể xuất phát ngay bằng lịch hiện tại. Gán tạm có thể đổi khi có sự kiện tiếp theo.
 5. Khi xe xuất phát, các đơn trên chuyến được cam kết và rời tập chờ. Simulator phát lại timeline phóng, giao, thu hồi, về depot, kiểm tra độc lập thời điểm giao và trạng thái sortie khi phát sự kiện. Đơn còn lại cuối episode được tính là chưa phục vụ. [Điều phối và vòng đời đơn](../dvrpsim_drone/simulator.py) · [DVRPSim](https://pypi.org/project/dvrpsim/1.0.0/)
+
+`--trip-refinement-passes` bật tinh chỉnh sau khi đã chốt đơn và giờ xuất phát. Mỗi lượt thử đảo một đoạn điểm dừng hoặc chuyển một điểm giao đủ điều kiện từ xe tải sang drone. Bộ điều phối chỉ nhận phương án giảm km có trọng số và hoàn tất trước hoặc đúng mốc về depot của kế hoạch ban đầu. Xe về sớm được giữ ở depot đến mốc khả dụng đã đặt, để lần điều phối sau dùng cùng lịch khả dụng. Kết quả ghi số chuyến đã đổi, số phút giữ xe và hash của tập khách đã phục vụ để đối chiếu theo episode. [Tinh chỉnh chuyến](../dvrpsim_drone/routing.py)
 
 ## Luật chấm vị trí chèn
 
@@ -72,10 +74,13 @@ Với bộ 100 khách, bốn nhóm tọa độ được sắp theo hash của t�
 |---|---|
 | `--fleet`, `--fold` | Số xe bắt buộc và nhóm tọa độ giữ lại |
 | `--seeds`, `--methods`, `--threads` | Seed khởi tạo tìm kiếm, lựa chọn GP/GPRT, số thread PyTorch |
-| `--config` | JSON huấn luyện, mặc định `dvrpsim_drone_additive.json` |
+| `--eval-workers` | Số tiến trình phát lại policy. Chế độ song song tái dùng kết quả cho các policy có cùng biểu thức. Dùng 1 tiến trình khi đo độ trễ điều phối |
+| `--trip-refinement-passes` | Số lượt cải thiện chuyến khi chạy `validation` hoặc `test`. Giá trị 0 phát lại chuyến gốc |
+| `--config` | Tên preset hoặc đường dẫn JSON huấn luyện, mặc định `additive` |
 | `--hold-minutes`, `--depart-after-hold` | Thời gian giữ ở depot, mặc định 5 phút. Cờ xuất phát sau thời gian giữ tắt cơ chế chờ thêm theo thời gian mở cửa |
 | `--drone-cost-ratio`, `--truck-only` | Trọng số km drone, mặc định 0.25. Cờ truck-only tắt ứng viên giao bằng drone |
-| `--retry-earlier-gaps`, `--screen-initial-rules` | Mở rộng tìm vị trí chèn khi cần, và sàng lọc luật khởi tạo trên train |
+| `--insertion-gaps`, `--retry-earlier-gaps` | Số vị trí chèn thử trong vòng đầu và tùy chọn thử các vị trí sớm hơn khi cần |
+| `--screen-initial-rules` | Sàng lọc luật khởi tạo trên train |
 | `--transfer`, `--resume` | Test trên bộ 200/400, hoặc tiếp tục một lượt train GPRT đang dang dở |
 
 [Giải thích cấu hình GP/Transformer/RL](MODEL.md#cấu-hình-từng-thành-phần) · [Lệnh huấn luyện và đánh giá](RUN_GPRT_VRPTW.md#huấn-luyện-và-test-xe-tải-với-drone)

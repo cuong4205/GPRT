@@ -6,7 +6,8 @@ import torch
 from torch import Tensor, nn
 
 from .config import GPRTConfig
-from .grammar import Grammar, Tree
+from .grammar import Grammar, Tree, subtree_at
+from .improvement import EditSite, edit_features, site_options
 
 
 @dataclass(slots=True)
@@ -15,6 +16,7 @@ class GeneratedExpression:
     token_ids: tuple[int, ...]
     log_probability: Tensor
     entropy: Tensor
+    site: EditSite | None = None
 
 
 class CausalTransformer(nn.Module):
@@ -59,6 +61,50 @@ class CausalTransformer(nn.Module):
             src_key_padding_mask=padding_mask,
         )
         return self.output(encoded)
+
+    def edit_scores(self, op: str, tokens: list[list[int]]) -> Tensor:
+        """One score per node in prefix order, before masking and normalization."""
+        g = self.grammar
+        width = max(map(len, tokens))
+        ids = [[g.bos_id, *row] + [g.pad_id] * (width - len(row)) for row in tokens]
+        # Reuse the scheduled operator's output column as a scalar score.
+        # The final token sees the whole parent. Each node sees its causal prefix.
+        return self(torch.tensor(ids, device=self.output.weight.device))[:, 1:, g.token_to_id[op]]
+
+    def sample_edit(self, op: str, contexts: list[tuple[str, Tree]]) -> GeneratedExpression:
+        """Choose a parent, a node within it, and one feature using the same decoder."""
+        g = self.grammar
+        options = site_options(contexts, g, op)
+        parents = list(options)
+        tokens = [g.encode_expression(t, False) for t in parents]
+        scores = self.edit_scores(op, tokens)
+        log_probs, entropies = [], []
+
+        def draw(logits: Tensor) -> int:
+            dist = torch.distributions.Categorical(logits=logits / self.config.temperature)
+            action = dist.sample()
+            log_probs.append(dist.log_prob(action))
+            entropies.append(dist.entropy())
+            return int(action.item())
+
+        # Separate normalizations prevent long parents getting more mass by size.
+        index = draw(torch.stack([scores[i, len(row) - 1] for i, row in enumerate(tokens)]))
+        parent = parents[index]
+        nodes = list(options[parent])
+        position = nodes[draw(scores[index, nodes])]
+        site = EditSite(parent, index + 1, options[parent][position])
+        subtree = subtree_at(parent, site.path)
+        # Insert the operator before the old subtree. Only the new right operand
+        # is sampled here. Siblings after it are copied without policy gradients.
+        prefix = [g.bos_id, *tokens[index][:position], g.token_to_id[op], *g.encode_expression(subtree, False)]
+        features = edit_features(g, op, subtree)
+        logits = self(torch.tensor([prefix], device=scores.device))[0, -1]
+        feature = features[draw(logits[[g.token_to_id[x] for x in features]])]
+        child = site.apply(op, feature)
+        return GeneratedExpression(
+            child, tuple(g.encode_expression(child, False)), torch.stack(log_probs).sum(),
+            torch.stack(entropies).mean(), site,
+        )
 
     def generate(
         self,
@@ -107,8 +153,15 @@ class CausalTransformer(nn.Module):
                 if (self.config.guided_mode == "additive_feature" and prefixes
                         and prefixes[row] and position == len(prefixes[row])):
                     # A constant only shifts every insertion score equally.
+                    features = self.grammar.features
+                    if self.config.advantage_mode == "parent_delta":
+                        op, *parent = prefixes[row]
+                        features = edit_features(
+                            self.grammar, self.grammar.id_to_token[op],
+                            self.grammar.decode_expression(parent),
+                        )
                     valid_ids = [token_id for token_id in valid_ids
-                                 if self.grammar.id_to_token[token_id] in self.grammar.features]
+                                 if self.grammar.id_to_token[token_id] in features]
                     if not valid_ids:
                         raise ValueError("The guided correction needs a valid feature token")
                 mask = torch.full_like(logits[row], float("-inf"))

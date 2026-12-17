@@ -14,7 +14,7 @@ from gprt_vrptw.evaluator import compile_tree
 from gprt_vrptw.grammar import DRONE_FEATURES, Tree
 
 from .data import DroneInstance, Settings
-from .routing import EPS, Plan, Schedule, insertions, ready_departure, schedule
+from .routing import EPS, Plan, Schedule, insertions, ready_departure, refine_trip, schedule
 
 SIMULATOR_VERSION = "dvrpsim-drone-v2"
 
@@ -41,6 +41,8 @@ class Episode:
     assignments_changed: int
     decision_seconds: tuple[float, ...] = field(compare=False)
     events: tuple[tuple, ...] = ()
+    refined_trips: int = 0
+    refinement_wait_minutes: float = 0.0
 
 
 class _QuietLoggingCallback(LoggingCallback):
@@ -60,7 +62,8 @@ class DroneModel(Model):
     def _init_logger(self):
         self.log = _QuietLoggingCallback(self)
 
-    def __init__(self, instance, settings, config, tree, capture_events, schedule_plan=None):
+    def __init__(self, instance, settings, config, tree, capture_events,
+                 schedule_plan=None, refinement_passes=0):
         super().__init__()
         self.instance = instance
         self.settings = settings
@@ -68,6 +71,7 @@ class DroneModel(Model):
         self.priority = compile_tree(tree, DRONE_FEATURES) if tree is not None else None
         self.capture_events = capture_events
         self.schedule_plan = schedule_plan or partial(schedule, instance, settings)
+        self.refinement_passes = refinement_passes
         self.events = []
         self.decision_seconds = []
         self.pending = set()
@@ -84,6 +88,8 @@ class DroneModel(Model):
         self.routes = []
         self.truck_km = self.drone_km = self.wait = 0.0
         self.drone_deliveries = self.changed = 0
+        self.refined_trips = 0
+        self.refinement_wait = 0.0
         self.decision_at = None
         for cid in range(1, len(instance.customers)):
             order = Order(str(cid))
@@ -220,6 +226,16 @@ class DroneModel(Model):
             self.request_dispatch()
 
     def depart(self, vid, plan, result):
+        available_at = result.finish
+        if self.refinement_passes:
+            previous = plan
+            plan, result = refine_trip(
+                self.instance, plan, result, self.env.now, self.schedule_plan,
+                passes=self.refinement_passes, drone_enabled=self.config.drone_enabled,
+                drone_cost_ratio=self.config.drone_cost_ratio,
+            )
+            self.refined_trips += int(plan != previous)
+            self.refinement_wait += available_at - result.finish
         ids = set(plan.orders)
         if len(ids) != len(plan.orders) or ids & self.committed or ids & self.completed or not ids <= self.pending:
             raise RuntimeError("Duplicate or unreleased order at departure")
@@ -236,9 +252,9 @@ class DroneModel(Model):
             order = self.get_order_by_id(str(cid))
             order.accept()
             order.pickup(self.vehicles_by_index[vid])
-        self.env.process(self.execute(vid, result))
+        self.env.process(self.execute(vid, result, available_at))
 
-    def execute(self, vid, result):
+    def execute(self, vid, result, available_at):
         timeline = [(moment, "deliver", cid, mode) for moment, cid, mode in result.deliveries]
         timeline.extend((moment, event, cid, "") for moment, event, cid in result.sortie_events)
         airborne = None
@@ -269,6 +285,9 @@ class DroneModel(Model):
         if airborne is not None:
             raise RuntimeError("Vehicle returned before drone recovery")
         yield self.env.medium_timeout(max(0, result.finish - self.env.now))
+        if result.finish < available_at:
+            self.record("arrive_at_depot", vid)
+            yield self.env.medium_timeout(max(0, available_at - self.env.now))
         self.truck_km += result.truck_km
         self.drone_km += result.drone_km
         self.wait += result.rendezvous_wait
@@ -278,11 +297,16 @@ class DroneModel(Model):
 
 
 def run_episode(instance: DroneInstance, settings: Settings, config: DispatchConfig,
-                tree: Tree | None, *, capture_events: bool = False, schedule_plan=None) -> Episode:
-    model = DroneModel(instance, settings, config, tree, capture_events, schedule_plan)
+                tree: Tree | None, *, capture_events: bool = False, schedule_plan=None,
+                refinement_passes: int = 0, model_class: type[DroneModel] | None = None) -> Episode:
+    if refinement_passes < 0:
+        raise ValueError("refinement_passes must be nonnegative")
+    model_type = model_class or DroneModel
+    model = model_type(instance, settings, config, tree, capture_events, schedule_plan, refinement_passes)
     model.env.run()
     if model.committed or len(model.completed | model.pending) != instance.customer_count:
         raise RuntimeError("Episode did not account for all orders")
     return Episode(tuple(model.routes), len(model.completed), model.truck_km, model.drone_km,
                    model.drone_deliveries, len(model.used), model.wait, model.changed,
-                   tuple(model.decision_seconds), tuple(model.events))
+                   tuple(model.decision_seconds), tuple(model.events),
+                   model.refined_trips, model.refinement_wait)

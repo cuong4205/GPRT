@@ -31,6 +31,31 @@ ARITY = {
     "if_else": 3,
 }
 
+def tree_paths(tree: Tree, prefix: tuple[int, ...] = ()) -> list[tuple[int, ...]]:
+    paths = [prefix]
+    if isinstance(tree, tuple):
+        for index, child in enumerate(tree[1:], 1):
+            paths.extend(tree_paths(child, prefix + (index,)))
+    return paths
+
+
+def subtree_at(tree: Tree, path: tuple[int, ...]) -> Tree:
+    node = tree
+    for index in path:
+        assert isinstance(node, tuple)
+        node = node[index]
+    return node
+
+
+def replace_subtree(tree: Tree, path: tuple[int, ...], replacement: Tree) -> Tree:
+    if not path:
+        return replacement
+    assert isinstance(tree, tuple)
+    values = list(tree)
+    values[path[0]] = replace_subtree(values[path[0]], path[1:], replacement)
+    return tuple(values)
+
+
 def tree_size(tree: Tree) -> int:
     return 1 if not isinstance(tree, tuple) else 1 + sum(tree_size(c) for c in tree[1:])
 

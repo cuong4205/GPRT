@@ -1,6 +1,7 @@
 """Feasible depot plans. A sortie serves one customer across one truck leg."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from .data import DroneInstance, Settings
@@ -118,3 +119,47 @@ def insertions(plan: Plan, cid: int, drone_allowed: bool, limit: int, *, skip: i
             yield Plan(stops, before + (0, sortie) + after)
         elif drone_allowed:
             yield Plan(plan.stops, before + (cid,) + after)
+
+
+def refinement_moves(instance: DroneInstance, plan: Plan, drone_enabled: bool) -> Iterator[Plan]:
+    stops, sorties = plan.stops, plan.sorties
+    for left in range(1, len(stops) - 1):
+        customer = stops[left]
+        if (drone_enabled and instance.drone_allowed[customer]
+                and sorties[left - 1] == sorties[left] == 0):
+            yield Plan(stops[:left] + stops[left + 1:],
+                       sorties[:left - 1] + (customer,) + sorties[left + 1:])
+        for right in range(left + 1, len(stops) - 1):
+            # The reversed truck legs carry their original drone deliveries.
+            # The bordering legs keep theirs and are checked on the new schedule.
+            yield Plan(stops[:left] + stops[left:right + 1][::-1] + stops[right + 1:],
+                       sorties[:left] + sorties[left:right][::-1] + sorties[right:])
+
+
+def refine_trip(
+    instance: DroneInstance,
+    plan: Plan,
+    result: Schedule,
+    start: float,
+    schedule_plan: Callable[[Plan, float], Schedule | None],
+    *,
+    passes: int,
+    drone_enabled: bool,
+    drone_cost_ratio: float,
+) -> tuple[Plan, Schedule]:
+    """Reduce weighted distance for the same orders within the original return deadline."""
+    available_at = result.finish
+    best_cost = result.truck_km + drone_cost_ratio * result.drone_km
+    for _ in range(passes):
+        best_plan = plan
+        for candidate in refinement_moves(instance, plan, drone_enabled):
+            scheduled = schedule_plan(candidate, start)
+            if scheduled is None or scheduled.finish > available_at:
+                continue
+            cost = scheduled.truck_km + drone_cost_ratio * scheduled.drone_km
+            if cost < best_cost - EPS:
+                best_plan, result, best_cost = candidate, scheduled, cost
+        if best_plan == plan:
+            break
+        plan = best_plan
+    return plan, result
