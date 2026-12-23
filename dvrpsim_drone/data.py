@@ -5,7 +5,8 @@ import csv
 import hashlib
 import io
 import math
-from dataclasses import dataclass
+import random
+from dataclasses import dataclass, replace
 from functools import reduce
 from operator import truediv
 from pathlib import Path
@@ -100,3 +101,23 @@ def layout_split(instances: list[DroneInstance], fold: int) -> dict[str, str]:
                     else "validation" if item.layout == validation else "train")
         for item in instances
     }
+
+
+def perturb_geometry(instance: DroneInstance, seed: int, span_fraction: float) -> DroneInstance:
+    """Create a synthetic spatial variant while preserving the depot and order attributes."""
+    if not math.isfinite(span_fraction) or not 0 < span_fraction < 1:
+        raise ValueError("Spatial perturbation must be a positive fraction of the original span")
+    xs = [customer.x for customer in instance.customers]
+    ys = [customer.y for customer in instance.customers]
+    radius = span_fraction * max(max(xs) - min(xs), max(ys) - min(ys))
+    if radius == 0:
+        raise ValueError(f"Cannot perturb a zero-span layout: {instance.name}")
+    rng = random.Random(f"geometry-jitter-v1:{instance.sha256}:{seed}")
+    locations = tuple(replace(customer, x=customer.x + rng.uniform(-radius, radius),
+                              y=customer.y + rng.uniform(-radius, radius))
+                      for customer in instance.customers[1:])
+    positions = [(customer.x, customer.y) for customer in locations]
+    layout = hashlib.sha256(repr(sorted(positions)).encode()).hexdigest()
+    digest = hashlib.sha256(repr((instance.sha256, "geometry-jitter-v1", seed, positions)).encode()).hexdigest()
+    return replace(instance, customers=(instance.depot, *locations), sha256=digest,
+                   layout=layout, source="synthetic-geometry")

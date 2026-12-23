@@ -7,14 +7,16 @@ import random
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import replace
 from unittest.mock import patch
 from pathlib import Path
 
 import torch
 
-from dvrpsim_drone.data import DroneInstance, Settings
+from dvrpsim_drone.audit import audit_episode
+from dvrpsim_drone.data import DroneInstance, Settings, perturb_geometry
 from dvrpsim_drone.evaluator import DynamicEvaluator, DynamicFitness as Fitness
-from dvrpsim_drone.simulator import DispatchConfig
+from dvrpsim_drone.simulator import DispatchConfig, run_episode
 from gprt_vrptw.config import GPRTConfig
 from gprt_vrptw.evaluator import compile_tree
 from gprt_vrptw.gp import crossover, mutate, run_gp_baseline, valid
@@ -26,6 +28,7 @@ from gprt_vrptw.grammar import (
     safe_evaluate,
     subtree_at,
     tree_depth,
+    tree_size,
     tree_to_prefix,
     tree_to_string,
 )
@@ -45,6 +48,7 @@ from gprt_vrptw.trainer import (
 )
 from gprt_vrptw.transformer import CausalTransformer
 from gprt_vrptw.instances import Customer
+from gprt_vrptw.splits import training_batch
 
 
 def tiny_instance(name: str = "tiny", sha: str = "tiny") -> DroneInstance:
@@ -91,6 +95,110 @@ def tiny_config(cycles: int = 2) -> GPRTConfig:
         validation_interval=2,
         validation_candidates=2,
     )
+
+
+def test_independent_trace_verifies_delivery_and_distances():
+    instance = tiny_instance()
+    evaluator = tiny_evaluator()
+    episode = run_episode(instance, evaluator.settings, evaluator.dispatch, "extra_cost", capture_events=True)
+    audit_episode(instance, evaluator.settings, episode)
+    with unittest.TestCase().assertRaisesRegex(ValueError, "reported distance disagree"):
+        audit_episode(instance, evaluator.settings, replace(episode, truck_km=episode.truck_km + 1))
+
+
+def test_spatial_variation_preserves_orders_and_recomputes_distances():
+    original = tiny_instance()
+    distance = original.distance(0, 1)
+    shifted = perturb_geometry(original, 10, 0.1)
+    assert shifted == perturb_geometry(original, 10, 0.1)
+    assert shifted.sha256 != perturb_geometry(original, 11, 0.1).sha256
+    assert shifted.layout != original.layout and shifted.depot == original.depot
+    assert shifted.release == original.release and shifted.drone_allowed == original.drone_allowed
+    assert shifted.distance(0, 1) != distance
+    for old, new in zip(original.customers, shifted.customers, strict=True):
+        assert replace(new, x=old.x, y=old.y) == old
+    evaluator = tiny_evaluator()
+    episode = run_episode(shifted, evaluator.settings, evaluator.dispatch, "extra_cost", capture_events=True)
+    audit_episode(shifted, evaluator.settings, episode)
+
+
+def test_training_stress_changes_only_one_batch_per_block_and_its_identity():
+    instances = [tiny_instance(str(i), f"hash-{i}") for i in range(4)]
+    batches = [[instance] for instance in instances]
+    for cycle in range(1, 17):
+        original = instances[(cycle - 1) % 4]
+        standard, = training_batch(batches, cycle, None)
+        stressed, = training_batch(batches, cycle, 1)
+        assert standard is original
+        assert stressed.name == original.name and stressed.customers == original.customers
+        if cycle in (1, 6, 11, 16):
+            assert stressed.max_vehicles == 1 and stressed.sha256 != original.sha256
+            assert stressed == training_batch(batches, cycle, 1)[0]
+        else:
+            assert stressed is original
+
+
+def test_subtree_replacement_preserves_siblings_and_respects_the_short_budget():
+    config = tiny_config()
+    config.max_tokens = 19
+    config.max_depth = 4
+    config.guided_samples = 1
+    config.guided_mode = "subtree_replacement"
+    parent = ("sub", ("max", "extra_cost", "service_delay"), "min_route_slack")
+    trainer = GPRTTrainer(config, evaluator=tiny_evaluator(), initial_trees=(parent,))
+    model = trainer.model.eval()
+    with torch.no_grad():
+        model.output.weight.zero_()
+        model.output.bias.zero_()
+        model.output.bias[trainer.grammar.token_to_id["add"]] = 10
+    guided, free = trainer._replacement_samples(2)
+    assert guided.tree[0] == parent[0]
+    assert guided.tree[1][0] == parent[1][0]
+    assert guided.tree[1][2] == parent[1][2]
+    assert guided.tree[2] == parent[2]
+    assert 1 <= tree_size(guided.tree[1][1]) <= 7
+    for sample in (guided, free):
+        assert trainer.grammar.validate_expression(tree_to_prefix(sample.tree))
+        assert torch.isfinite(sample.log_probability)
+
+
+def test_reference_reward_uses_same_batch_seed_without_extra_simulations(tmp_path):
+    config = tiny_config(cycles=1)
+    config.advantage_mode = "reference_delta"
+    config.stress_train_fleet = 1
+    train, validation = [tiny_instance("train", "train")], [tiny_instance("validation", "val")]
+    initial = ("extra_cost",)
+    evaluator = tiny_evaluator()
+    trainer = GPRTTrainer(config, evaluator=evaluator, initial_trees=initial)
+    result = trainer.train(train, validation, seed=8, output_dir=tmp_path,
+                           split_manifest={"train": "train", "validation": "validation"})
+    baseline = tiny_evaluator()
+    run_gp_baseline(train, validation, config, 8, evaluator=baseline, initial_trees=initial)
+    assert evaluator.stats.train_instance_requests == baseline.stats.train_instance_requests
+    assert result.logs[0]["baseline_for_loss"] == 0
+    assert all(key[2] == 2 for key in evaluator.cache if key[1] == "val")
+    assert any(key[2] == 1 for key in evaluator.cache)
+
+
+def test_gp_reuses_train_elites_before_final_validation():
+    config = tiny_config()
+    config.archive_seed_count = 1
+    config.validation_interval = config.cycles
+    config.reuse_screened_elites = True
+    evaluator = tiny_evaluator()
+    train = [tiny_instance("train", "train")]
+    observations = []
+
+    def observe(archive, *args, **kwargs):
+        observations.append((sum(entry['screening_fitness'] is not None for entry in archive.values()),
+                             evaluator.stats.validation_instance_requests))
+        return select_archive_seeds(archive, *args, **kwargs)
+
+    with patch("gprt_vrptw.gp.select_archive_seeds", side_effect=observe):
+        run_gp_baseline(train, [tiny_instance("validation", "val")], config, 7,
+                        evaluator=evaluator, initial_trees=("extra_cost",))
+    assert observations[0] == (0, 0)
+    assert observations[1][0] > 0 and observations[1][1] == 0
 
 
 class GrammarTests(unittest.TestCase):
@@ -268,6 +376,31 @@ class ParentEditTests(unittest.TestCase):
         self.config.elite_screening_candidates = 4
         self.config.archive_seed_count = 1
         self.ref = Fitness(0, 0.10, 20, 10, 0.001)
+
+    def test_paired_subtree_control_shares_contexts_and_budget(self):
+        self.config.guided_mode = "subtree_replacement"
+        self.config.edit_reward = "gp_margin"
+        train, validation = [tiny_instance("train", "train")], [tiny_instance("val", "val")]
+        initial = (("sub", "extra_cost", "slack"),)
+        gp_eval, neural_eval = tiny_evaluator(), tiny_evaluator()
+        progress = io.StringIO()
+        with redirect_stdout(progress):
+            run_gp_baseline(train, validation, self.config, 62, evaluator=gp_eval,
+                            initial_trees=initial, progress=True)
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            result = GPRTTrainer(self.config, evaluator=neural_eval, initial_trees=initial).train(
+                train, validation, seed=62, output_dir=Path(directory),
+                split_manifest={"train": "train", "val": "validation"},
+            )
+        first_gp = json.loads(progress.getvalue().splitlines()[0])["edits"]
+        first_neural = result.logs[0]["edits"]
+        for baseline, learned in zip(first_gp, first_neural, strict=True):
+            for field in ("parent", "path", "parent_fitness", "operator"):
+                self.assertEqual(baseline[field], learned[field])
+            self.assertEqual(learned["operator"], "replace_subtree")
+            self.assertIn("reward", learned)
+        for phase in ("train_instance_requests", "screening_instance_requests", "validation_instance_requests"):
+            self.assertEqual(getattr(gp_eval.stats, phase), getattr(neural_eval.stats, phase))
 
     def test_reward_sign_is_anchored_to_parent(self):
         ref = self.ref

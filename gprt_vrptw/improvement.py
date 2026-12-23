@@ -80,9 +80,12 @@ def edit_features(grammar: Grammar, op: str, parent: Tree) -> list[str]:
 
 
 def edit_contexts(
-    ranked: list[tuple[Fitness, Tree]], grammar: Grammar, count: int,
+    ranked: list[tuple[Fitness, Tree]], grammar: Grammar, count: int, *, subtree: bool = False,
 ) -> list[tuple[str, Tree]]:
     """Fix the shortlist and signs before sampling any neural actions."""
+    if subtree:
+        choices = [("replace_subtree", tree) for tree in dict.fromkeys(tree for _, tree in ranked) for _ in range(2)]
+        return [choices[i % len(choices)] for i in range(count)]
     parents = dict.fromkeys(
         tree for _, tree in ranked
         if tree_depth(tree) < grammar.max_depth and tree_size(tree) + 2 <= grammar.max_tokens
@@ -101,6 +104,13 @@ class EditSite(NamedTuple):
 
     def apply(self, op: str, feature: str) -> Tree:
         return replace_subtree(self.parent, self.path, (op, subtree_at(self.parent, self.path), feature))
+
+
+def replacement_sites(contexts: list[tuple[str, Tree]], cycle: int) -> list[EditSite]:
+    ranks = {tree: rank for rank, tree in enumerate(dict.fromkeys(tree for _, tree in contexts), start=1)}
+    paths = {tree: tree_paths(tree)[1:] or [()] for tree in ranks}
+    return [EditSite(tree, ranks[tree], paths[tree][(2 * (cycle - 1) + index % 2) % len(paths[tree])])
+            for index, (_, tree) in enumerate(contexts)]
 
 
 def site_options(
@@ -138,12 +148,19 @@ def edit_log(
         parent = site.parent if site else fixed
         path = site.path if site else ()
         node = subtree_at(child, path)
-        if (not isinstance(node, tuple) or len(node) != 3 or node[0] != op
-                or replace_subtree(child, path, node[1]) != parent):
+        if op == "replace_subtree":
+            original = subtree_at(parent, path)
+            detail = {"replacement": tree_to_string(node)}
+        elif isinstance(node, tuple) and len(node) == 3 and node[0] == op:
+            original = node[1]
+            detail = {"feature": node[2]}
+        else:
+            raise ValueError("Invalid edit operator at the selected site")
+        if replace_subtree(child, path, original) != parent:
             raise ValueError("The sampled edit must preserve the parent outside its insertion")
         reference = scores[tree_to_string(parent)]
         rows.append({
-            "parent": tree_to_string(parent), "operator": op, "feature": node[2],
+            "parent": tree_to_string(parent), "operator": op, **detail,
             **({"parent_rank": site.rank, "path": list(path)} if site else {}),
             "child": tree_to_string(child), "parent_fitness": list(reference),
             "child_fitness": list(score), "gain": improvement(score, reference, total),

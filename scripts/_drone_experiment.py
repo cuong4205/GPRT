@@ -112,20 +112,31 @@ def shift_release(instance, scenario):
     return replace(instance, release=tuple(releases), sha256=identity((instance.sha256, releases)))
 
 
-def replay_group(tokens, names, prefilter, scenario=None):
+@lru_cache(maxsize=128)
+def geometry_case(name, seed, span_fraction):
+    from dvrpsim_drone.data import perturb_geometry
+
+    return perturb_geometry(replay_dataset()[name], seed, span_fraction)
+
+
+def replay_group(tokens, names, prefilter, scenario=None, audit=False):
     model_class = None
     if prefilter:
         from scripts._insertion_prefilter import PrefilteredDroneModel
 
         model_class = PrefilteredDroneModel
     data = replay_dataset()
-    instances = [data[name] for name in names]
-    if scenario is not None:
-        instances = [shift_release(item, scenario) for item in instances]
-    return evaluate(prefix_to_tree(tokens), instances, SETTINGS, DISPATCH, model_class=model_class)
+    if isinstance(scenario, dict) and scenario.get("kind") == "geometry-jitter-v1":
+        instances = [geometry_case(name, scenario["seed"], scenario["span_fraction"]) for name in names]
+    elif scenario is not None:
+        instances = [shift_release(data[name], scenario) for name in names]
+    else:
+        instances = [data[name] for name in names]
+    return evaluate(prefix_to_tree(tokens), instances, SETTINGS, DISPATCH, model_class=model_class, audit=audit)
 
 
-def replay_episodes(names_by_tree, workers, prefilter, scenario=None, checkpoint_dir=None, prior_dirs=()):
+def replay_episodes(names_by_tree, workers, prefilter, scenario=None, checkpoint_dir=None, prior_dirs=(), *,
+                    audit=False):
     rows_by_tree = {}
     if checkpoint_dir is not None:
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -138,8 +149,11 @@ def replay_episodes(names_by_tree, workers, prefilter, scenario=None, checkpoint
                 batch = ordered[start:start + 8]
                 checkpoint = None
                 if checkpoint_dir is not None:
-                    key = identity([tokens, [(name, data[name].sha256) for name in batch], FLEET,
-                                    asdict(SETTINGS), asdict(DISPATCH), SIMULATOR_VERSION, scenario, prefilter])
+                    identity_data = [tokens, [(name, data[name].sha256) for name in batch], FLEET,
+                                     asdict(SETTINGS), asdict(DISPATCH), SIMULATOR_VERSION, scenario, prefilter]
+                    if audit:
+                        identity_data.append("trace-audit-v1")
+                    key = identity(identity_data)
                     checkpoint = checkpoint_dir / f"{key}.json"
                     existing = next((folder / checkpoint.name for folder in (checkpoint_dir, *prior_dirs)
                                      if (folder / checkpoint.name).is_file()), None)
@@ -147,7 +161,7 @@ def replay_episodes(names_by_tree, workers, prefilter, scenario=None, checkpoint
                         rows_by_tree.setdefault(tokens, {}).update(
                             (row["instance"], row) for row in read_json(existing))
                         continue
-                future = pool.submit(replay_group, tokens, batch, prefilter, scenario)
+                future = pool.submit(replay_group, tokens, batch, prefilter, scenario, audit)
                 futures[future] = (tokens, checkpoint)
         for future in as_completed(futures):
             tokens, checkpoint = futures[future]

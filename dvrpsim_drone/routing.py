@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import cached_property, lru_cache
 
 from .data import DroneInstance, Settings
 
@@ -14,7 +15,7 @@ class Plan:
     stops: tuple[int, ...] = (0, 0)
     sorties: tuple[int, ...] = (0,)
 
-    @property
+    @cached_property
     def orders(self) -> tuple[int, ...]:
         return self.stops[1:-1] + tuple(cid for cid in self.sorties if cid)
 
@@ -119,6 +120,12 @@ def insertions(plan: Plan, cid: int, drone_allowed: bool, limit: int, *, skip: i
             yield Plan(stops, before + (0, sortie) + after)
         elif drone_allowed:
             yield Plan(plan.stops, before + (cid,) + after)
+
+
+@lru_cache(maxsize=16_384)
+def insertion_options(plan: Plan, cid: int, drone_allowed: bool, limit: int, skip: int) -> tuple[Plan, ...]:
+    """Construct the same immutable candidates once across policies and times."""
+    return tuple(insertions(plan, cid, drone_allowed, limit, skip=skip))
 
 
 def refinement_moves(instance: DroneInstance, plan: Plan, drone_enabled: bool) -> Iterator[Plan]:
