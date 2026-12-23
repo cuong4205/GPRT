@@ -6,7 +6,7 @@ import torch
 from torch import Tensor, nn
 
 from .config import GPRTConfig
-from .grammar import Grammar, Tree, subtree_at
+from .grammar import ARITY, Grammar, GrammarState, Tree, replace_subtree, subtree_at, tree_paths
 from .improvement import EditSite, edit_features, site_options
 
 
@@ -105,6 +105,34 @@ class CausalTransformer(nn.Module):
             child, tuple(g.encode_expression(child, False)), torch.stack(log_probs).sum(),
             torch.stack(entropies).mean(), site,
         )
+
+    def sample_replacement(self, parent: Tree, path: tuple[int, ...]) -> GeneratedExpression:
+        """Draw one short subtree with the existing siblings fixed."""
+        grammar = self.grammar
+        at = tree_paths(parent).index(path)
+        encoded = grammar.encode_expression(parent, include_special=False)
+        prefix = encoded[:at]
+        token_limit, _ = grammar.replacement_budget(parent, path)
+        state = GrammarState([len(path)])
+        tokens, log_probs, entropies = [], [], []
+        device = self.output.weight.device
+        while not state.complete:
+            remaining = token_limit - len(tokens) - 1
+            valid = [token for token in grammar.valid_tokens(state)
+                     if len(state.pending_depths) - 1 + ARITY.get(token, 0) <= remaining]
+            token_ids = [grammar.token_to_id[token] for token in valid]
+            inputs = torch.tensor([[grammar.bos_id, *prefix, *tokens]], device=device)
+            logits = self(inputs)[0, -1, token_ids] / self.config.temperature
+            distribution = torch.distributions.Categorical(logits=logits)
+            action = distribution.sample()
+            chosen = int(action.item())
+            log_probs.append(distribution.log_prob(action))
+            entropies.append(distribution.entropy())
+            grammar.step(state, valid[chosen])
+            tokens.append(token_ids[chosen])
+        child = replace_subtree(parent, path, grammar.decode_expression(tokens))
+        return GeneratedExpression(child, tuple(grammar.encode_expression(child, False)),
+                                   torch.stack(log_probs).sum(), torch.stack(entropies).mean())
 
     def generate(
         self,

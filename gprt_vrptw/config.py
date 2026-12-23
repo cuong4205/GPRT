@@ -85,6 +85,7 @@ class GPRTConfig:
 
     # Training coverage.
     require_full_train_coverage: bool = True
+    stress_train_fleet: int | None = None
 
     @classmethod
     def load(cls, source: str | Path) -> GPRTConfig:
@@ -127,17 +128,19 @@ class GPRTConfig:
             raise ValueError("imitation_warmup_steps cannot be negative")
         if not 0 <= self.guided_samples <= self.transformer_samples:
             raise ValueError("guided_samples must fit the Transformer sample budget")
-        if self.guided_mode not in {"complete_prefix", "additive_feature"}:
-            raise ValueError("guided_mode must be complete_prefix or additive_feature")
+        if self.guided_mode not in {"complete_prefix", "additive_feature", "subtree_replacement"}:
+            raise ValueError("Unknown guided_mode")
         random_seed_slots = self.population_size - self.transformer_samples
         if self.archive_seed_count > random_seed_slots:
             raise ValueError("archive seeds must replace random seeds, not increase the population")
-        if self.advantage_mode not in {"ewma_scale", "batch_standardize", "none", "parent_delta"}:
+        if self.advantage_mode not in {"ewma_scale", "batch_standardize", "none", "parent_delta", "reference_delta"}:
             raise ValueError("Unknown advantage_mode")
+        if self.stress_train_fleet is not None and self.stress_train_fleet < 1:
+            raise ValueError("The stress fleet must be positive")
         if self.advantage_mode == "parent_delta":
-            if (self.guided_mode != "additive_feature" or not self.guided_samples
+            if (self.guided_mode not in {"additive_feature", "subtree_replacement"} or not self.guided_samples
                     or self.guided_samples != self.transformer_samples):
-                raise ValueError("parent_delta requires an additive edit for every sample")
+                raise ValueError("parent_delta requires a paired edit for every sample")
             if self.max_depth < 1 or self.max_tokens < 3 or self.gp_generations < 1:
                 raise ValueError("parent_delta requires space for an edit and at least one GP generation")
         if not 0 < self.elite_fraction <= 1:
@@ -146,12 +149,15 @@ class GPRTConfig:
             raise ValueError("online_edit_lr must be finite and nonnegative")
         if self.online_edit_lr and self.advantage_mode != "parent_delta":
             raise ValueError("online updates require parent_delta")
+        if self.online_edit_lr and self.guided_mode == "subtree_replacement":
+            raise ValueError("Paired subtree replacement uses batched updates")
         if self.learn_edit_sites and not self.online_edit_lr:
             raise ValueError("learning edit locations requires the online parent editor")
         if self.edit_reward not in {"parent", "gp_best", "gp_margin"}:
             raise ValueError("Unknown edit_reward")
-        if self.edit_reward != "parent" and not self.online_edit_lr:
-            raise ValueError("A GP-relative reward requires the online parent editor")
+        paired_subtrees = self.advantage_mode == "parent_delta" and self.guided_mode == "subtree_replacement"
+        if self.edit_reward != "parent" and not (self.online_edit_lr or paired_subtrees):
+            raise ValueError("A GP-relative reward requires an online editor or paired subtree replacement")
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)

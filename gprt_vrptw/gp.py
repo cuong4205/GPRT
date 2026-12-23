@@ -12,9 +12,9 @@ from .evaluator import Evaluator
 from .grammar import (
     Grammar, Tree, replace_subtree, simplify_tree, subtree_at, tree_paths, tree_to_prefix, tree_to_string,
 )
-from .improvement import EditSite, edit_contexts, edit_features, edit_log, site_options
+from .improvement import EditSite, edit_contexts, edit_features, edit_log, replacement_sites, site_options
 from .selection import Archive, instance_set_id, record_observation, select_archive_seeds, validation_candidates
-from .splits import stratified_batches, stratified_sample
+from .splits import stratified_batches, stratified_sample, training_batch
 
 if TYPE_CHECKING:
     from .evaluator import Fitness
@@ -145,7 +145,8 @@ def evolve_parents(
         [(scores[tree_to_string(tree)], tree) for tree in candidates],
         key=lambda item: (item[0], tree_to_string(item[1])),
     )
-    contexts = edit_contexts(ranked, grammar, config.transformer_samples)
+    contexts = edit_contexts(ranked, grammar, config.transformer_samples,
+                             subtree=config.guided_mode == "subtree_replacement")
     return ParentPool(population, scores, history, contexts, old, pool_size, random_seeds)
 
 
@@ -198,7 +199,7 @@ def run_gp_baseline(
     edit_rng = random.Random(seed)
     for cycle in range(1, config.cycles + 1):
         cycle_started = time.perf_counter()
-        batch = batches[(cycle - 1) % len(batches)]
+        batch = training_batch(batches, cycle, config.stress_train_fleet)
         edits = []
         if config.advantage_mode == "parent_delta":
             # Same GP, grammar, edit slots and screening as the learned editor.
@@ -206,20 +207,29 @@ def run_gp_baseline(
                 archive, evaluator, screening, initial_trees, batch, rng, grammar, config
             )
             children, sites = [], []
-            for op, parent in pool.contexts:
-                if config.learn_edit_sites:
-                    choices = site_options(pool.contexts, grammar, op)
-                    rank = edit_rng.randrange(len(choices))
-                    parent = list(choices)[rank]
-                    path = edit_rng.choice(list(choices[parent].values()))
-                    site = EditSite(parent, rank + 1, path)
-                    feature = edit_rng.choice(edit_features(grammar, op, subtree_at(parent, path)))
-                    children.append(site.apply(op, feature))
-                    sites.append(site)
-                else:
-                    children.append((op, parent, edit_rng.choice(edit_features(grammar, op, parent))))
+            subtree_edit = config.guided_mode == "subtree_replacement"
+            if subtree_edit:
+                sites = replacement_sites(pool.contexts, cycle)
+                for site in sites:
+                    tokens, depth = grammar.replacement_budget(site.parent, site.path)
+                    replacement = Grammar(tokens, depth, features=grammar.features).random_tree(edit_rng)
+                    children.append(replace_subtree(site.parent, site.path, replacement))
+            else:
+                for op, parent in pool.contexts:
+                    if config.learn_edit_sites:
+                        choices = site_options(pool.contexts, grammar, op)
+                        rank = edit_rng.randrange(len(choices))
+                        parent = list(choices)[rank]
+                        path = edit_rng.choice(list(choices[parent].values()))
+                        site = EditSite(parent, rank + 1, path)
+                        feature = edit_rng.choice(edit_features(grammar, op, subtree_at(parent, path)))
+                        children.append(site.apply(op, feature))
+                        sites.append(site)
+                    else:
+                        children.append((op, parent, edit_rng.choice(edit_features(grammar, op, parent))))
             fitnesses = [evaluator.fitness(tree, batch) for tree in children]
-            edits = edit_log(pool.contexts, children, fitnesses, pool.scores, batch, sites or None)
+            edits = edit_log(pool.contexts, children, fitnesses, pool.scores, batch, sites or None,
+                             reward_mode=config.edit_reward if subtree_edit else "parent")
             pairs = [(pool.scores[tree_to_string(t)], t) for t in pool.population]
             pairs.extend(zip(fitnesses, children))
             for fitness, tree in pairs:
@@ -229,19 +239,25 @@ def run_gp_baseline(
             old_elites, _ = select_archive_seeds(
                 archive, evaluator, screening, screening[:config.behavior_probe_size],
                 config.archive_seed_count,
+                excluded_expressions={tree_to_string(tree) for tree in initial_trees}
+                if config.reuse_screened_elites else None,
             )
             seeds = old_elites + list(initial_trees)
             while len(seeds) < config.population_size:
                 seeds.append(grammar.random_tree(rng, grow=len(seeds) % 2 == 0))
             population, _, _ = evolve_population(seeds, batch, evaluator, rng, grammar, config)
+            final_pairs = []
             for tree in population:
                 fitness = evaluator.fitness(tree, batch)
                 record_observation(archive, tree, fitness, cycle, batch)
+                final_pairs.append((fitness, tree))
             # Match the extra on-policy requests with random exploration.
             for _ in range(config.transformer_samples):
                 tree = grammar.random_tree(rng, grow=True)
                 fitness = evaluator.fitness(tree, batch)
                 record_observation(archive, tree, fitness, cycle, batch)
+            if config.reuse_screened_elites:
+                screen_elites(final_pairs, evaluator, screening, config, archive)
         if cycle % config.validation_interval == 0 or cycle == config.cycles:
             candidates = validation_candidates(
                 archive, evaluator, screening, config.validation_candidates, initial_trees, validated

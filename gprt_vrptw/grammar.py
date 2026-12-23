@@ -270,6 +270,10 @@ class Grammar:
             tokens.append(token)
         return prefix_to_tree(tokens)
 
+    def replacement_budget(self, parent: Tree, path: tuple[int, ...]) -> tuple[int, int]:
+        tokens = self.max_tokens - tree_size(parent) + tree_size(subtree_at(parent, path))
+        return min(7, tokens), self.max_depth - len(path)
+
     def encode_expression(self, tree: Tree, include_special: bool = True) -> list[int]:
         tokens = tree_to_prefix(tree)
         if not self.validate_expression(tokens):

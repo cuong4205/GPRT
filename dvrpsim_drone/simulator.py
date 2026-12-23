@@ -14,7 +14,7 @@ from gprt_vrptw.evaluator import compile_tree
 from gprt_vrptw.grammar import DRONE_FEATURES, Tree
 
 from .data import DroneInstance, Settings
-from .routing import EPS, Plan, Schedule, insertions, ready_departure, refine_trip, schedule
+from .routing import EPS, Plan, Schedule, insertion_options, ready_departure, refine_trip, schedule
 
 SIMULATOR_VERSION = "dvrpsim-drone-v2"
 
@@ -172,7 +172,7 @@ class DroneModel(Model):
                 if seen_empty:
                     continue
                 seen_empty = True
-            for index, candidate in enumerate(insertions(plan, cid, drone_allowed, limit, skip=skip)):
+            for index, candidate in enumerate(insertion_options(plan, cid, drone_allowed, limit, skip)):
                 result = self.schedule_plan(candidate, now)
                 if result is None:
                     continue

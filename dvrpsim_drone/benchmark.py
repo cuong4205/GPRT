@@ -58,11 +58,16 @@ def benchmark_manifest(instances, split, settings, dispatch, fleet, fold, *, scr
     return manifest
 
 
-def evaluate(tree, instances, settings, dispatch, refinement_passes=0, *, model_class=None):
+def evaluate(tree, instances, settings, dispatch, refinement_passes=0, *, model_class=None, audit=False):
+    if audit:
+        from .audit import audit_episode
+
     rows = []
     for instance in instances:
         result = run_episode(instance, settings, dispatch, tree, refinement_passes=refinement_passes,
-                             model_class=model_class)
+                             model_class=model_class, capture_events=audit)
+        if audit:
+            audit_episode(instance, settings, result)
         latencies = sorted(result.decision_seconds)
         p95 = latencies[math.ceil(0.95 * len(latencies)) - 1] if latencies else 0
         served_ids = sorted(cid for route in result.routes for cid in route[1:] if cid > 0)
@@ -83,5 +88,6 @@ def evaluate(tree, instances, settings, dispatch, refinement_passes=0, *, model_
             "refined_trips": result.refined_trips,
             "refinement_wait_minutes": result.refinement_wait_minutes,
             "decision_p95_seconds": p95,
+            **({"audited_trace_sha256": identity(result.events)} if audit else {}),
         })
     return rows

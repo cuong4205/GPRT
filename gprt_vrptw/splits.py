@@ -3,6 +3,8 @@ from __future__ import annotations
 import random
 import re
 from collections import defaultdict
+from dataclasses import replace
+from hashlib import sha256
 
 from .instances import VRPTWInstance
 
@@ -47,3 +49,17 @@ def stratified_sample(
     """Fixed, family-balanced screening subset independent of training seed."""
     ordered = [item for batch in stratified_batches(instances, 1) for item in batch]
     return ordered[: min(size, len(ordered))]
+
+
+def training_batch(
+    batches: list[list[VRPTWInstance]], cycle: int, stress_fleet: int | None,
+) -> list[VRPTWInstance]:
+    batch = batches[(cycle - 1) % len(batches)]
+    block, offset = divmod(cycle - 1, 4)
+    if stress_fleet is None or offset != block % 4:
+        return batch
+    if any(stress_fleet >= instance.max_vehicles for instance in batch):
+        raise ValueError("The stress fleet must be smaller than the standard fleet")
+    return [replace(instance, max_vehicles=stress_fleet,
+                    sha256=sha256(f"{instance.sha256}:fleet:{stress_fleet}".encode()).hexdigest())
+            for instance in batch]

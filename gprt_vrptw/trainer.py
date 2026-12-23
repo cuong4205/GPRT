@@ -22,10 +22,10 @@ from .evaluator import (
     rank_rewards,
 )
 from .gp import evolve_parents, evolve_population, screen_elites
-from .grammar import Grammar, Tree, tree_depth, tree_size, tree_to_prefix, tree_to_string
-from .improvement import customer_total, edit_log, edit_reward, improvement
+from .grammar import Grammar, Tree, simplify_tree, tree_depth, tree_paths, tree_size, tree_to_prefix, tree_to_string
+from .improvement import customer_total, edit_log, edit_reward, improvement, replacement_sites
 from .selection import record_observation, select_archive_seeds, validation_candidates
-from .splits import stratified_batches, stratified_sample
+from .splits import stratified_batches, stratified_sample, training_batch
 from .transformer import CausalTransformer, GeneratedExpression
 
 if TYPE_CHECKING:
@@ -283,14 +283,17 @@ class GPRTTrainer:
 
     def save_checkpoint(self, path: Path, seed: int, split_manifest: dict[str, str]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(self._state(seed, split_manifest), path)
+        temporary = path.with_suffix(".tmp")
+        torch.save(self._state(seed, split_manifest), temporary)
+        temporary.replace(path)
 
-    def load_checkpoint(self, path: Path) -> int:
+    def load_checkpoint(self, path: Path, split_manifest: dict[str, str] | None = None) -> int:
         state = torch.load(path, map_location=self.device, weights_only=False)
         checkpoint_config = {
             "reuse_screened_elites": False, "gain_weighted_elites": False,
             "reserve_initial_validation": False, "online_edit_lr": 0.0, "use_reinforce": True,
             "learn_edit_sites": False, "edit_reward": "parent",
+            "stress_train_fleet": None,
             **state["config"]
         }
         if checkpoint_config != self.config.to_dict():
@@ -301,6 +304,8 @@ class GPRTTrainer:
             raise ValueError("Checkpoint initial trees differ from the current run")
         if state["routing_runtime"] != self.evaluator.runtime_info:
             raise ValueError("Checkpoint evaluator protocol differs from the current run")
+        if split_manifest is not None and state["split"] != split_manifest:
+            raise ValueError("Checkpoint split differs from the current run")
         self.model.load_state_dict(state["model"])
         self.optimizer.load_state_dict(state["optimizer"])
         self.archive = state["archive"]
@@ -348,7 +353,7 @@ class GPRTTrainer:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.gradient_clip)
                 self.optimizer.step()
         else:
-            checkpoint_seed = self.load_checkpoint(resume)
+            checkpoint_seed = self.load_checkpoint(resume, split_manifest)
             if checkpoint_seed != seed:
                 raise ValueError("Resume seed differs from checkpoint")
         batches = stratified_batches(
@@ -369,6 +374,7 @@ class GPRTTrainer:
             raise ValueError("Resume screening set differs from checkpoint")
         self.screening_instance_names = expected_screening_names
         edit_mode = self.config.advantage_mode == "parent_delta"
+        reference_mode = self.config.advantage_mode == "reference_delta"
         behavior_probe = screening_instances[: self.config.behavior_probe_size]
         last_checkpoint = output_dir / "last.pt"
         best_checkpoint = output_dir / "best.pt"
@@ -376,7 +382,7 @@ class GPRTTrainer:
         for cycle in range(self.completed_cycles + 1, self.config.cycles + 1):
             wall_started = time.perf_counter()
             stats_before = EvaluationStats(**asdict(self.evaluator.stats))
-            batch = batches[(cycle - 1) % len(batches)]
+            batch = training_batch(batches, cycle, self.config.stress_train_fleet)
             self.seen_training_instances.update(instance.name.lower() for instance in batch)
             self.model.train()
             contexts = []
@@ -398,6 +404,15 @@ class GPRTTrainer:
                 samples, initial_fitness, online_updates, evaluation_seconds = self._online_edits(
                     contexts, gp_scores, batch
                 )
+            elif self.config.guided_mode == "subtree_replacement":
+                if edit_mode:
+                    samples = []
+                    for site in replacement_sites(contexts, cycle):
+                        sample = self.model.sample_replacement(site.parent, site.path)
+                        sample.site = site
+                        samples.append(sample)
+                else:
+                    samples = self._replacement_samples(cycle)
             else:
                 prefixes = None
                 if edit_mode:
@@ -452,6 +467,10 @@ class GPRTTrainer:
                     for row, (weight, norm) in zip(edits, online_updates, strict=True):
                         row.update(policy_weight=weight, score_gradient_norm=norm)
                 all_rewards = [row.get("reward", row["gain"]) for row in edits]
+            elif reference_mode:
+                reference = gp_scores[tree_to_string(simplify_tree(self.initial_trees[0]))]
+                customers = customer_total(batch)
+                all_rewards = [improvement(score, reference, customers) for score in initial_fitness]
             else:
                 all_rewards = rank_rewards(initial_fitness)
             rewards = torch.tensor(
@@ -459,7 +478,7 @@ class GPRTTrainer:
             ).detach()
             reward_mean = float(rewards.mean().item())
             reward_std = float(rewards.std(unbiased=False).item())
-            if edit_mode:
+            if edit_mode or reference_mode:
                 baseline_for_loss = 0.0
                 advantages = rewards
             else:
@@ -593,6 +612,9 @@ class GPRTTrainer:
                 "training_coverage": len(self.seen_training_instances) / len(train_instances),
                 "gradient_step": cycle,
                 "neural_unique_samples": len(neural_expressions),
+                "neural_expressions": sorted(neural_expressions | {
+                    tree_to_string(simplify_tree(tree)) for tree in on_policy_trees
+                }),
                 "neural_seed_count": 0 if edit_mode else len(on_policy_trees),
                 "archive_seed_pool_size": archive_seed_pool_size,
                 "archive_seed_count": len(archive_seed_trees),
@@ -662,13 +684,24 @@ class GPRTTrainer:
             validation_instance_names=tuple(i.name.lower() for i in validation_instances),
         )
 
-    def _guided_prefixes(self, cycle: int) -> list[tuple[int, ...]] | None:
+    def _guide_trees(self) -> list[Tree]:
         screened = sorted(
             (entry for entry in self.archive.values() if entry["screening_fitness"] is not None),
             key=lambda entry: (entry["screening_fitness"], tree_to_string(entry["tree"])),
         )
         archive_guides = screened[:self.config.elite_screening_candidates]
-        guides = [*self.initial_trees, *(entry["tree"] for entry in archive_guides)]
+        return list(dict.fromkeys([*self.initial_trees, *(entry["tree"] for entry in archive_guides)]))
+
+    def _replacement_samples(self, cycle: int) -> list[GeneratedExpression]:
+        sites = [(tree, path) for tree in self._guide_trees() for path in tree_paths(tree) if path]
+        guided = self.config.guided_samples if sites else 0
+        offset = (cycle - 1) * guided
+        samples = [self.model.sample_replacement(*sites[(offset + index) % len(sites)])
+                   for index in range(guided)]
+        return samples + self.model.generate(self.config.transformer_samples - guided)
+
+    def _guided_prefixes(self, cycle: int) -> list[tuple[int, ...]] | None:
+        guides = self._guide_trees()
         if self.config.guided_mode == "additive_feature":
             if not self.grammar.features:
                 return None
@@ -676,7 +709,7 @@ class GPRTTrainer:
             # orientations are legal and use the existing grammar and tree budget.
             cuts = dict.fromkeys(
                 (self.grammar.token_to_id[op], *self.grammar.encode_expression(tree, include_special=False))
-                for tree in dict.fromkeys(guides)
+                for tree in guides
                 if tree_depth(tree) < self.grammar.max_depth
                 and tree_size(tree) + 2 <= self.grammar.max_tokens
                 for op in ("add", "sub")
